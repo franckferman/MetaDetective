@@ -782,8 +782,7 @@ class CurlProfile:
             value: Optional[str] = None
 
             # -H'Accept:...' attached-short-value form
-            if (tok.startswith('-') and not tok.startswith('--')
-                    and len(tok) > 2 and tok[:2] in cls._READ_OPTS):
+            if tok.startswith('-') and not tok.startswith('--') and len(tok) > 2 and tok[:2] in cls._READ_OPTS:
                 opt, value = tok[:2], tok[2:]
                 i += 1
             elif tok.startswith('-'):
@@ -2244,11 +2243,11 @@ LLM_PAID_PROVIDERS = frozenset({"anthropic", "openai"})
 
 LLM_DEFAULTS: Dict[str, Dict[str, str]] = {
     "claude-code": {"model": "", "endpoint": ""},
-    "ollama":      {"model": "llama3.2", "endpoint": "http://127.0.0.1:11434"},
-    "anthropic":   {"model": "claude-opus-5-5",
-                    "endpoint": "https://api.anthropic.com"},
-    "openai":      {"model": "gpt-4o-mini",
-                    "endpoint": "https://api.openai.com"},
+    "ollama": {"model": "llama3.2", "endpoint": "http://127.0.0.1:11434"},
+    "anthropic": {"model": "claude-opus-5-5",
+                  "endpoint": "https://api.anthropic.com"},
+    "openai": {"model": "gpt-4o-mini",
+               "endpoint": "https://api.openai.com"},
 }
 
 EMAIL_CATEGORIES = ("real_human", "role_based", "software_signature", "garbage")
@@ -2905,8 +2904,8 @@ def main():
     if args.curl_file and not args.scraping:
         parser.error("--curl-file only applies to scraping mode (--scraping/-s or an http(s) target).")
 
-    if (args.llm_provider or args.llm_model or args.llm_endpoint
-            or args.llm_dry_run or args.yes_send) and not args.classify:
+    llm_flag_used = any((args.llm_provider, args.llm_model, args.llm_endpoint, args.llm_dry_run, args.yes_send))
+    if llm_flag_used and not args.classify:
         parser.error("--llm-* and --yes-send options require --classify.")
 
     if args.classify and args.scraping:
@@ -3043,9 +3042,8 @@ def main():
                 provider = resolve_llm_provider(args.llm_provider)
             except LLMError as exc:
                 parser.error(f"--classify: {exc}")
-            if (provider in LLM_PAID_PROVIDERS
-                    and not args.yes_send
-                    and not args.llm_dry_run):
+            paid_needs_confirm = provider in LLM_PAID_PROVIDERS and not args.yes_send and not args.llm_dry_run
+            if paid_needs_confirm:
                 Logger.warning(
                     f"--classify will send extracted identities to the paid "
                     f"'{provider}' API. Pass --yes-send to confirm, "
