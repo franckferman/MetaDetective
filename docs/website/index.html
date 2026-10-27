@@ -576,6 +576,16 @@
         <p class="exhibit-desc">Pass a path or a URL, MetaDetective figures out the rest: <span class="hi">MetaDetective.py ./loot/</span> analyzes, <span class="hi">MetaDetective.py https://target.com/</span> scrapes. The classic <span class="hi">-d</span> / <span class="hi">-s -u</span> flags still work, safeguards intact.</p>
       </div>
 
+      <div class="exhibit">
+        <div class="exhibit-tag">
+          <div class="exhibit-num">10</div>
+          <span class="exhibit-label">Exhibit J</span>
+          <span class="new-tag">new</span>
+        </div>
+        <h3 class="exhibit-title">Browser Header Replay</h3>
+        <p class="exhibit-desc">Cloudflare, Datadome and Akamai gate on the full request fingerprint, not just the User-Agent. <span class="hi">--curl-file</span> reads a request copied from the browser dev tools (<span class="hi">Copy as cURL</span>), replays every header on every scrape, and scopes cookies to the source host so <span class="hi">--follow-extern</span> never leaks session material.</p>
+      </div>
+
     </div>
   </div>
 </section>
