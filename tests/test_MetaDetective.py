@@ -743,5 +743,383 @@ class TestCliCurlFileScopeMismatchWarns(unittest.TestCase):
         self.assertFalse(p.in_scope("https://targetB.example/y"))
 
 
+# ============================================================================
+# AI-assisted triage (--classify)
+# ============================================================================
+
+
+class _FakeHTTPResp:
+    """Minimal context-manager stand-in for urlopen() return value."""
+
+    def __init__(self, body: bytes, code: int = 200):
+        self._body = body
+        self.code = code
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self, n=-1):
+        if n is None or n < 0:
+            return self._body
+        return self._body[:n]
+
+
+class TestResolveLLMProvider(unittest.TestCase):
+
+    def test_explicit_name_is_passed_through(self):
+        self.assertEqual(md.resolve_llm_provider("ollama"), "ollama")
+        self.assertEqual(md.resolve_llm_provider("anthropic"), "anthropic")
+
+    def test_explicit_unknown_name_raises(self):
+        with self.assertRaises(md.LLMError):
+            md.resolve_llm_provider("bogus")
+
+    def test_auto_prefers_claude_code_when_cli_present(self):
+        with patch("shutil.which", return_value="/usr/local/bin/claude"):
+            self.assertEqual(md.resolve_llm_provider(None), "claude-code")
+
+    def test_auto_falls_back_to_ollama_when_cli_missing_and_daemon_up(self):
+        with patch("shutil.which", return_value=None), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   return_value=_FakeHTTPResp(b"{}")):
+            self.assertEqual(md.resolve_llm_provider(None), "ollama")
+
+    def test_auto_falls_back_to_anthropic_env_when_no_local(self):
+        with patch("shutil.which", return_value=None), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   side_effect=OSError("conn refused")), \
+             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k",
+                                     "OPENAI_API_KEY": ""}, clear=False):
+            self.assertEqual(md.resolve_llm_provider(None), "anthropic")
+
+    def test_auto_falls_back_to_openai_env_when_no_other(self):
+        with patch("shutil.which", return_value=None), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   side_effect=OSError("conn refused")), \
+             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "",
+                                     "OPENAI_API_KEY": "k"}, clear=False):
+            self.assertEqual(md.resolve_llm_provider(None), "openai")
+
+    def test_auto_no_backend_raises_unavailable(self):
+        with patch("shutil.which", return_value=None), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   side_effect=OSError("conn refused")), \
+             patch.dict(os.environ, {"ANTHROPIC_API_KEY": "",
+                                     "OPENAI_API_KEY": ""}, clear=False):
+            with self.assertRaises(md.LLMUnavailable):
+                md.resolve_llm_provider(None)
+
+
+class TestLLMCallOllama(unittest.TestCase):
+
+    def test_posts_prompt_and_returns_response_text(self):
+        body = json.dumps({"response": "ok"}).encode("utf-8")
+        with patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   return_value=_FakeHTTPResp(body)) as uo:
+            out = md._llm_call_ollama("hi", None, "llama3.2",
+                                      "http://127.0.0.1:11434", 5.0)
+        self.assertEqual(out, "ok")
+        # The urlopen gets a prepared Request as positional arg.
+        req = uo.call_args[0][0]
+        self.assertEqual(req.full_url, "http://127.0.0.1:11434/api/generate")
+        self.assertEqual(req.get_method(), "POST")
+        payload = json.loads(req.data)
+        self.assertEqual(payload["model"], "llama3.2")
+        self.assertEqual(payload["prompt"], "hi")
+        self.assertFalse(payload["stream"])
+
+    def test_empty_response_raises(self):
+        body = json.dumps({"response": ""}).encode("utf-8")
+        with patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   return_value=_FakeHTTPResp(body)):
+            with self.assertRaises(md.LLMError):
+                md._llm_call_ollama("hi", None, "llama3.2",
+                                    "http://127.0.0.1:11434", 5.0)
+
+    def test_connection_refused_bubbles_as_unavailable(self):
+        with patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   side_effect=OSError("refused")):
+            with self.assertRaises(md.LLMUnavailable):
+                md._llm_call_ollama("hi", None, "llama3.2",
+                                    "http://127.0.0.1:11434", 5.0)
+
+
+class TestLLMCallAnthropic(unittest.TestCase):
+
+    def test_sends_auth_headers_and_parses_content(self):
+        body = json.dumps({"content": [
+            {"type": "text", "text": "classified"}
+        ]}).encode("utf-8")
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "sekret"}, clear=False), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   return_value=_FakeHTTPResp(body)) as uo:
+            out = md._llm_call_anthropic("hi", "sys", "claude-opus-5-5",
+                                         "https://api.anthropic.com", 5.0)
+        self.assertEqual(out, "classified")
+        req = uo.call_args[0][0]
+        self.assertEqual(req.get_header("X-api-key"), "sekret")
+        self.assertEqual(req.get_header("Anthropic-version"), "2023-06-01")
+
+    def test_missing_api_key_raises_auth_error(self):
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": ""}, clear=False):
+            with self.assertRaises(md.LLMAuthError):
+                md._llm_call_anthropic("hi", None, "m", "https://x", 5.0)
+
+    def test_http_401_surfaces_as_auth_error(self):
+        import urllib.error as uerr
+        http_err = uerr.HTTPError("https://api.anthropic.com/v1/messages", 401,
+                                  "unauth", {}, None)
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "k"}, clear=False), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   side_effect=http_err):
+            with self.assertRaises(md.LLMAuthError):
+                md._llm_call_anthropic("hi", None, "m", "https://x", 5.0)
+
+
+class TestLLMCallOpenAI(unittest.TestCase):
+
+    def test_sends_bearer_and_parses_message(self):
+        body = json.dumps({"choices": [
+            {"message": {"content": "yo"}}
+        ]}).encode("utf-8")
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "sk-xxx"}, clear=False), \
+             patch("src.MetaDetective.MetaDetective.urllib.request.urlopen",
+                   return_value=_FakeHTTPResp(body)) as uo:
+            out = md._llm_call_openai("hi", "sys", "gpt-4o-mini",
+                                      "https://api.openai.com", 5.0)
+        self.assertEqual(out, "yo")
+        req = uo.call_args[0][0]
+        self.assertEqual(req.get_header("Authorization"), "Bearer sk-xxx")
+
+    def test_missing_api_key_raises_auth_error(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}, clear=False):
+            with self.assertRaises(md.LLMAuthError):
+                md._llm_call_openai("hi", None, "m", "https://x", 5.0)
+
+
+class _FakeProc:
+    def __init__(self, stdout="", stderr="", rc=0):
+        self.stdout = stdout
+        self.stderr = stderr
+        self.returncode = rc
+
+
+class TestLLMCallClaudeCode(unittest.TestCase):
+
+    def test_runs_cli_in_print_mode_and_returns_stdout(self):
+        with patch("src.MetaDetective.MetaDetective.subprocess.run",
+                   return_value=_FakeProc(stdout="hello\n")) as m:
+            out = md._llm_call_claude_code("hi", None, "", 5.0)
+        self.assertEqual(out, "hello")
+        cmd = m.call_args[0][0]
+        self.assertIn("claude", cmd)
+        self.assertIn("-p", cmd)
+
+    def test_model_override_passed_to_cli(self):
+        with patch("src.MetaDetective.MetaDetective.subprocess.run",
+                   return_value=_FakeProc(stdout="ok")) as m:
+            md._llm_call_claude_code("hi", None, "claude-opus-5-5", 5.0)
+        cmd = m.call_args[0][0]
+        self.assertIn("--model", cmd)
+        self.assertIn("claude-opus-5-5", cmd)
+
+    def test_binary_missing_raises_unavailable(self):
+        with patch("src.MetaDetective.MetaDetective.subprocess.run",
+                   side_effect=FileNotFoundError("no claude")):
+            with self.assertRaises(md.LLMUnavailable):
+                md._llm_call_claude_code("hi", None, "", 5.0)
+
+    def test_nonzero_rc_raises_error(self):
+        with patch("src.MetaDetective.MetaDetective.subprocess.run",
+                   return_value=_FakeProc(rc=1, stderr="boom")):
+            with self.assertRaises(md.LLMError):
+                md._llm_call_claude_code("hi", None, "", 5.0)
+
+
+class TestParseClassificationJson(unittest.TestCase):
+
+    def test_direct_json(self):
+        self.assertEqual(md.parse_classification_json('{"a":1}'), {"a": 1})
+
+    def test_markdown_fenced_json(self):
+        raw = "Here you go:\n```json\n{\"a\":2}\n```\nThanks."
+        self.assertEqual(md.parse_classification_json(raw), {"a": 2})
+
+    def test_fenced_json_without_language_tag(self):
+        raw = "```\n[1,2,3]\n```"
+        self.assertEqual(md.parse_classification_json(raw), [1, 2, 3])
+
+    def test_brace_balanced_scan(self):
+        raw = "noise before {\"items\":[]} and trailing"
+        self.assertEqual(md.parse_classification_json(raw), {"items": []})
+
+    def test_nested_braces_and_strings(self):
+        raw = 'prefix {"a": {"b": "has } brace"}, "c": 1} suffix'
+        self.assertEqual(md.parse_classification_json(raw),
+                         {"a": {"b": "has } brace"}, "c": 1})
+
+    def test_unparseable_raises(self):
+        with self.assertRaises(md.LLMError):
+            md.parse_classification_json("totally not json")
+
+
+class TestBuildPrompts(unittest.TestCase):
+
+    def test_email_prompt_lists_items_and_schema(self):
+        p = md._build_email_prompt(["a@x.com", "b@y.com"])
+        self.assertIn("a@x.com", p)
+        self.assertIn("b@y.com", p)
+        for cat in md.EMAIL_CATEGORIES:
+            self.assertIn(cat, p)
+
+    def test_author_prompt_lists_items_and_schema(self):
+        p = md._build_author_prompt(["John Smith", "Administrator"])
+        self.assertIn("John Smith", p)
+        self.assertIn("Administrator", p)
+        for cat in md.AUTHOR_CATEGORIES:
+            self.assertIn(cat, p)
+
+
+class TestCoerceItems(unittest.TestCase):
+
+    def test_preserves_input_order_even_if_llm_reorders(self):
+        raw = {"items": [
+            {"value": "b", "category": "real_human"},
+            {"value": "a", "category": "role_based"},
+        ]}
+        out = md._coerce_items(raw, md.EMAIL_CATEGORIES, ["a", "b"])
+        self.assertEqual([r["value"] for r in out], ["a", "b"])
+        self.assertEqual(out[0]["category"], "role_based")
+        self.assertEqual(out[1]["category"], "real_human")
+
+    def test_unknown_category_falls_back_to_last_category(self):
+        raw = {"items": [{"value": "a", "category": "banana"}]}
+        out = md._coerce_items(raw, md.EMAIL_CATEGORIES, ["a"])
+        self.assertEqual(out[0]["category"], md.EMAIL_CATEGORIES[-1])
+
+    def test_missing_input_gets_fallback_category(self):
+        raw = {"items": [{"value": "a", "category": "real_human"}]}
+        out = md._coerce_items(raw, md.EMAIL_CATEGORIES, ["a", "b"])
+        self.assertEqual(out[1]["category"], md.EMAIL_CATEGORIES[-1])
+
+    def test_non_list_raises(self):
+        with self.assertRaises(md.LLMError):
+            md._coerce_items("not a list", md.EMAIL_CATEGORIES, ["a"])
+
+
+class TestClassifyEndToEnd(unittest.TestCase):
+
+    def test_classify_emails_dispatches_through_llm_complete(self):
+        canned = json.dumps({"items": [
+            {"value": "a@x.com", "category": "real_human"},
+            {"value": "noreply@x.com", "category": "role_based"},
+        ]})
+        with patch("src.MetaDetective.MetaDetective.llm_complete",
+                   return_value=canned) as m:
+            out = md.classify_emails(["a@x.com", "noreply@x.com"],
+                                     provider="ollama")
+        self.assertEqual(out[0]["category"], "real_human")
+        self.assertEqual(out[1]["category"], "role_based")
+        # system prompt should be forwarded
+        self.assertEqual(m.call_args.kwargs["system"], md._EMAIL_SYSTEM)
+
+    def test_classify_authors_empty_input_returns_empty_without_llm(self):
+        with patch("src.MetaDetective.MetaDetective.llm_complete") as m:
+            out = md.classify_authors([], provider="ollama")
+        self.assertEqual(out, [])
+        m.assert_not_called()
+
+
+class TestCorrelateIdentities(unittest.TestCase):
+
+    def test_matches_full_name_against_email_local_part(self):
+        authors = [{"value": "John Smith", "category": "real_human"},
+                   {"value": "Administrator", "category": "service_account"}]
+        emails = [{"value": "johnsmith@acme.com", "category": "real_human"},
+                  {"value": "noreply@acme.com", "category": "role_based"}]
+        hits = md.correlate_identities(authors, emails)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["author"], "John Smith")
+        self.assertEqual(hits[0]["email"], "johnsmith@acme.com")
+
+    def test_non_human_rows_never_match(self):
+        authors = [{"value": "Microsoft Office User",
+                    "category": "template_default"}]
+        emails = [{"value": "microsoftofficeuser@x.com",
+                   "category": "real_human"}]
+        self.assertEqual(md.correlate_identities(authors, emails), [])
+
+    def test_short_tokens_do_not_trigger_false_positive(self):
+        # Single-letter tokens are skipped so 'A B' does not match everything.
+        authors = [{"value": "A B", "category": "real_human"}]
+        emails = [{"value": "zzz@x.com", "category": "real_human"}]
+        self.assertEqual(md.correlate_identities(authors, emails), [])
+
+
+class TestDisplayClassification(unittest.TestCase):
+
+    def test_dry_run_prints_prompt_without_network(self):
+        md_mod = md
+        meta = [{"Author": "John Smith",
+                 "Hyperlinks": "mailto:johnsmith@acme.com"}]
+        with patch("src.MetaDetective.MetaDetective.llm_complete") as net, \
+             patch("sys.stdout", new_callable=StringIO) as out:
+            md_mod.display_classification(meta, [], provider="ollama",
+                                          model=None, endpoint=None,
+                                          dry_run=True)
+        net.assert_not_called()
+        content = out.getvalue()
+        self.assertIn("CLASSIFICATION (dry-run", content)
+        self.assertIn("John Smith", content)
+        self.assertIn("johnsmith@acme.com", content)
+
+    def test_llm_error_is_surfaced_and_does_not_crash(self):
+        meta = [{"Author": "John Smith",
+                 "Hyperlinks": "mailto:a@x.com"}]
+        with patch("src.MetaDetective.MetaDetective.llm_complete",
+                   side_effect=md.LLMError("down")), \
+             patch("sys.stdout", new_callable=StringIO), \
+             patch("sys.stderr", new_callable=StringIO) as err:
+            md.display_classification(meta, [], provider="ollama",
+                                      model=None, endpoint=None,
+                                      dry_run=False)
+        self.assertIn("author classification failed", err.getvalue())
+        self.assertIn("email classification failed", err.getvalue())
+
+    def test_empty_metadata_prints_nothing_sensitive(self):
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            md.display_classification([], [], provider="ollama", model=None,
+                                      endpoint=None, dry_run=False)
+        self.assertIn("No identities to classify.", out.getvalue())
+
+
+class TestCliClassifyRejectsScraping(unittest.TestCase):
+
+    def test_classify_with_scraping_errors(self):
+        with patch.object(md.sys, "argv",
+                          ["prog", "--scraping", "--scan",
+                           "--url", "https://ex.com", "--classify"]), \
+             patch("src.MetaDetective.MetaDetective.check_exiftool_installed"), \
+             patch("src.MetaDetective.MetaDetective.show_banner"):
+            with self.assertRaises(SystemExit) as cm:
+                md.main()
+            self.assertEqual(cm.exception.code, 2)
+
+
+class TestCliLlmFlagsRequireClassify(unittest.TestCase):
+
+    def test_llm_provider_alone_errors(self):
+        with patch.object(md.sys, "argv",
+                          ["prog", "-d", ".", "--llm-provider", "ollama"]), \
+             patch("src.MetaDetective.MetaDetective.check_exiftool_installed"), \
+             patch("src.MetaDetective.MetaDetective.show_banner"):
+            with self.assertRaises(SystemExit) as cm:
+                md.main()
+            self.assertEqual(cm.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

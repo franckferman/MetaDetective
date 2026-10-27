@@ -586,6 +586,16 @@
         <p class="exhibit-desc">Cloudflare, Datadome and Akamai gate on the full request fingerprint, not just the User-Agent. <span class="hi">--curl-file</span> reads a request copied from the browser dev tools (<span class="hi">Copy as cURL</span>), replays every header on every scrape, and scopes cookies to the source host so <span class="hi">--follow-extern</span> never leaks session material.</p>
       </div>
 
+      <div class="exhibit">
+        <div class="exhibit-tag">
+          <div class="exhibit-num">11</div>
+          <span class="exhibit-label">Exhibit K</span>
+          <span class="new-tag">new</span>
+        </div>
+        <h3 class="exhibit-title">AI-Assisted Triage</h3>
+        <p class="exhibit-desc">Metadata dumps mix real humans with template defaults, service accounts and software signatures. <span class="hi">--classify</span> buckets authors and emails through a local or remote LLM and flags author/email pairs that likely point to the same person. Local-first auto-detect (<span class="hi">claude</span> CLI, then <span class="hi">ollama</span>) keeps the data on your box; paid providers are gated behind <span class="hi">--yes-send</span>, and <span class="hi">--llm-dry-run</span> prints the exact prompt instead of sending it.</p>
+      </div>
+
     </div>
   </div>
 </section>

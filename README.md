@@ -364,6 +364,7 @@ python3 MetaDetective.py -d ./loot/ --display all
 |------|-------------|
 | `--summary` | Statistical overview: file count, unique identities, emails, GPS exposure, tools, date range |
 | `--timeline` | Chronological view of document creation and modification events |
+| `--classify` | Opt-in LLM triage of extracted identities (see [AI-assisted triage](#ai-assisted-triage-opt-in)) |
 | `--no-banner` | Suppress the ASCII banner for scripting and pipeline use |
 
 ### Export formats
@@ -434,6 +435,54 @@ pbpaste | python3 MetaDetective.py --scraping --scan --url https://target.com/ -
 - Request bodies and non-GET methods in the command are ignored (scraping is GET-only).
 
 > This gets past header- and cookie-based checks. It does not change the TLS or HTTP/2 fingerprint of Python's HTTP client, so a service that fingerprints the connection itself may still block the scraper. Imported cookies are session credentials - keep the file private and delete it when the engagement is done.
+
+### AI-assisted triage (opt-in)
+
+Metadata dumps mix OSINT-useful rows with noise: real humans ("John Smith", "john.smith@acme.com") sit next to template defaults ("Microsoft Office User"), service accounts ("Administrator", "root"), software signatures ("Adobe Illustrator", "LaTeX") and role-based mailboxes ("noreply@...", "support@..."). `--classify` runs the extracted authors and emails through a local or remote LLM and buckets each row into one of four categories per axis, then flags author/email pairs that likely point to the same person.
+
+```bash
+# Local-first: auto-detects 'claude' CLI, then ollama, then env-var API keys
+python3 MetaDetective.py -d ./loot/ --summary --classify
+
+# Explicit backend + model
+python3 MetaDetective.py -d ./loot/ --classify --llm-provider ollama --llm-model llama3.2
+
+# Remote ollama (useful when the model lives on a GPU box)
+python3 MetaDetective.py -d ./loot/ --classify --llm-provider ollama \
+                                     --llm-endpoint http://10.0.0.5:11434
+
+# Paid API (requires ANTHROPIC_API_KEY or OPENAI_API_KEY in env + --yes-send)
+python3 MetaDetective.py -d ./loot/ --classify --llm-provider anthropic --yes-send
+```
+
+**Providers** (`--llm-provider`):
+
+| Provider | Mode | Credential | Cost |
+|----------|------|------------|------|
+| `claude-code` | wraps the local `claude` CLI | none if CLI installed | included in the Claude Code plan |
+| `ollama` | HTTP to a local or remote ollama daemon | none | free, local |
+| `anthropic` | HTTPS to api.anthropic.com | `ANTHROPIC_API_KEY` env var | per-token API billing |
+| `openai` | HTTPS to api.openai.com | `OPENAI_API_KEY` env var | per-token API billing |
+
+Default: auto-detect, local-first (`claude` CLI > ollama daemon > `ANTHROPIC_API_KEY` > `OPENAI_API_KEY`).
+
+**Opt-in and safety:**
+
+- Nothing contacts the network without `--classify`. Full stop.
+- Paid providers (`anthropic`, `openai`) require `--yes-send` so you don't accidentally bill an API key on a large corpus. `--llm-dry-run` prints the exact prompt that would leave your machine without sending it.
+- When a provider is unreachable or the API key is missing, classification fails cleanly with a logged error. The rest of the analysis (`--summary`, `--timeline`, exports) still runs.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--classify` | off | Enable LLM classification. No network call without this flag |
+| `--llm-provider` | auto | `claude-code`, `ollama`, `anthropic`, or `openai` |
+| `--llm-model` | provider's default | Override the model name |
+| `--llm-endpoint` | provider's default | Override the endpoint URL |
+| `--llm-timeout` | 180 | Per-request timeout in seconds |
+| `--llm-dry-run` | off | Print the prompt instead of sending it |
+| `--yes-send` | off | Confirm paid-provider use for non-interactive runs |
+
+> The identities you send are typically public once a document is published, but a corpus of them is still information about the target. Prefer `claude-code` or `ollama` when the engagement is sensitive. `--llm-dry-run` is the right first step on an unfamiliar target.
 
 ### Reverse geocoding and privacy
 

@@ -2216,6 +2216,537 @@ def display_timeline(all_metadata: List[Dict[str, Any]], ignore_patterns: List[s
     print("=" * 70 + "\n")
 
 
+# ============================================================================
+# AI-assisted Triage (--classify)
+# ============================================================================
+#
+# Opt-in classification of the identities (authors, creators, emails) found in
+# the extracted metadata. The problem it solves: metadata dumps mix real humans
+# worth investigating with template defaults ("Microsoft Office User"), service
+# accounts ("root", "Administrator"), software signatures ("Adobe Illustrator"),
+# and role-based mailboxes ("noreply@...", "info@..."). On a real engagement the
+# OSINT-useful rows are a small fraction and sorting them by hand is tedious.
+#
+# Design:
+#   - stdlib-pure. No new dependency. urllib for HTTP providers, subprocess for
+#     the local 'claude' CLI, same single-file brand as the rest of the tool.
+#   - Opt-in. Nothing contacts the network without --classify, and paid
+#     providers require a second confirmation unless --yes-send is set.
+#   - Provider-agnostic. 4 backends: claude-code (local CLI), ollama (local
+#     daemon), anthropic and openai (HTTPS APIs with env-var keys).
+#   - Private by default. Auto-detect prefers local backends (claude-code,
+#     then ollama) before anything that leaves the machine.
+
+
+LLM_PROVIDERS = ("claude-code", "ollama", "anthropic", "openai")
+
+LLM_PAID_PROVIDERS = frozenset({"anthropic", "openai"})
+
+LLM_DEFAULTS: Dict[str, Dict[str, str]] = {
+    "claude-code": {"model": "", "endpoint": ""},
+    "ollama":      {"model": "llama3.2", "endpoint": "http://127.0.0.1:11434"},
+    "anthropic":   {"model": "claude-opus-5-5",
+                    "endpoint": "https://api.anthropic.com"},
+    "openai":      {"model": "gpt-4o-mini",
+                    "endpoint": "https://api.openai.com"},
+}
+
+EMAIL_CATEGORIES = ("real_human", "role_based", "software_signature", "garbage")
+AUTHOR_CATEGORIES = ("real_human", "template_default", "service_account",
+                     "software_signature")
+
+
+class LLMError(Exception):
+    """Base class for the LLM subsystem."""
+
+
+class LLMUnavailable(LLMError):
+    """Backend not reachable: binary missing, daemon down, network error."""
+
+
+class LLMAuthError(LLMError):
+    """Required credential is missing or rejected by the provider."""
+
+
+def resolve_llm_provider(name: Optional[str]) -> str:
+    """Return the provider to use. Explicit name wins; otherwise auto-detect.
+
+    Order: local-first. 'claude' CLI, then ollama daemon, then ANTHROPIC_API_KEY,
+    then OPENAI_API_KEY. Fails cleanly if nothing is available.
+    """
+    if name:
+        if name not in LLM_PROVIDERS:
+            raise LLMError(f"unknown provider: {name!r} "
+                           f"(available: {', '.join(LLM_PROVIDERS)})")
+        return name
+
+    import shutil
+    if shutil.which("claude"):
+        return "claude-code"
+
+    endpoint = LLM_DEFAULTS["ollama"]["endpoint"]
+    try:
+        req = urllib.request.Request(f"{endpoint}/api/tags")
+        with urllib.request.urlopen(req, timeout=1) as resp:
+            resp.read(1)
+        return "ollama"
+    except (urllib.error.URLError, http.client.HTTPException, OSError):
+        pass
+
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        return "anthropic"
+    if os.environ.get("OPENAI_API_KEY"):
+        return "openai"
+
+    raise LLMUnavailable(
+        "no LLM provider available. Install the 'claude' CLI, start ollama, "
+        "set ANTHROPIC_API_KEY or OPENAI_API_KEY, "
+        "or pass --llm-provider explicitly."
+    )
+
+
+def _llm_post_json(endpoint: str, path: str, payload: Dict[str, Any],
+                   headers: Dict[str, str], timeout: float) -> Dict[str, Any]:
+    """POST a JSON body and return the parsed JSON response, or raise LLMError."""
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(endpoint.rstrip("/") + path, data=body,
+                                 method="POST")
+    req.add_header("Content-Type", "application/json")
+    for k, v in headers.items():
+        req.add_header(k, v)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+        except OSError:
+            pass
+        if exc.code in (401, 403):
+            raise LLMAuthError(f"{exc.code} from provider: {detail}") from exc
+        raise LLMError(f"HTTP {exc.code} from provider: {detail}") from exc
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+        raise LLMUnavailable(f"provider unreachable: {exc}") from exc
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise LLMError(f"provider returned non-JSON payload: {exc}") from exc
+
+
+def _llm_call_ollama(prompt: str, system: Optional[str],
+                     model: str, endpoint: str, timeout: float) -> str:
+    payload: Dict[str, Any] = {
+        "model": model,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.0},
+    }
+    if system:
+        payload["system"] = system
+    resp = _llm_post_json(endpoint, "/api/generate", payload, {}, timeout)
+    text = resp.get("response", "")
+    if not isinstance(text, str) or not text:
+        raise LLMError("ollama returned an empty response")
+    return text
+
+
+def _llm_call_anthropic(prompt: str, system: Optional[str],
+                        model: str, endpoint: str, timeout: float) -> str:
+    key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if not key:
+        raise LLMAuthError("ANTHROPIC_API_KEY is not set")
+    payload: Dict[str, Any] = {
+        "model": model,
+        "max_tokens": 2048,
+        "temperature": 0.0,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if system:
+        payload["system"] = system
+    headers = {"x-api-key": key, "anthropic-version": "2023-06-01"}
+    resp = _llm_post_json(endpoint, "/v1/messages", payload, headers, timeout)
+    blocks = resp.get("content") or []
+    for b in blocks:
+        if isinstance(b, dict) and b.get("type") == "text":
+            txt = b.get("text", "")
+            if isinstance(txt, str) and txt:
+                return txt
+    raise LLMError("anthropic returned no text content")
+
+
+def _llm_call_openai(prompt: str, system: Optional[str],
+                     model: str, endpoint: str, timeout: float) -> str:
+    key = os.environ.get("OPENAI_API_KEY", "")
+    if not key:
+        raise LLMAuthError("OPENAI_API_KEY is not set")
+    messages: List[Dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    payload = {
+        "model": model,
+        "temperature": 0.0,
+        "messages": messages,
+    }
+    headers = {"Authorization": f"Bearer {key}"}
+    resp = _llm_post_json(endpoint, "/v1/chat/completions", payload, headers,
+                          timeout)
+    choices = resp.get("choices") or []
+    if not choices:
+        raise LLMError("openai returned no choices")
+    msg = choices[0].get("message") or {}
+    txt = msg.get("content", "")
+    if not isinstance(txt, str) or not txt:
+        raise LLMError("openai returned an empty message")
+    return txt
+
+
+def _llm_call_claude_code(prompt: str, system: Optional[str],
+                          model: str, timeout: float) -> str:
+    """Run the local 'claude' CLI in print mode. No API key required.
+
+    'claude -p' prints the completion and exits.
+    """
+    cmd = ["claude", "-p"]
+    if model:
+        cmd.extend(["--model", model])
+    full = prompt if not system else f"{system}\n\n{prompt}"
+    try:
+        proc = subprocess.run(cmd, input=full, capture_output=True,
+                              text=True, timeout=timeout)
+    except FileNotFoundError as exc:
+        raise LLMUnavailable(f"'claude' CLI not found on PATH: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise LLMUnavailable(
+            f"'claude' CLI timed out after {timeout}s") from exc
+    if proc.returncode != 0:
+        err = proc.stderr.strip()[:400]
+        raise LLMError(f"'claude' CLI exited {proc.returncode}: {err}")
+    out = proc.stdout.strip()
+    if not out:
+        raise LLMError("'claude' CLI returned empty output")
+    return out
+
+
+def llm_complete(prompt: str, *, provider: str,
+                 model: Optional[str] = None,
+                 endpoint: Optional[str] = None,
+                 system: Optional[str] = None,
+                 timeout: float = 60.0) -> str:
+    """Send a prompt to the chosen provider and return the raw text response."""
+    if provider not in LLM_PROVIDERS:
+        raise LLMError(f"unknown provider: {provider!r}")
+    defaults = LLM_DEFAULTS[provider]
+    eff_model = model or defaults["model"]
+    eff_endpoint = endpoint or defaults["endpoint"]
+    if provider == "ollama":
+        return _llm_call_ollama(prompt, system, eff_model, eff_endpoint, timeout)
+    if provider == "anthropic":
+        return _llm_call_anthropic(prompt, system, eff_model, eff_endpoint,
+                                   timeout)
+    if provider == "openai":
+        return _llm_call_openai(prompt, system, eff_model, eff_endpoint, timeout)
+    return _llm_call_claude_code(prompt, system, eff_model, timeout)
+
+
+_JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+
+
+def parse_classification_json(raw: str) -> Any:
+    """Extract the first JSON value from an LLM response.
+
+    LLMs often wrap JSON in markdown fences or add commentary. We try, in order:
+    direct json.loads, markdown-fence extraction, then a brace-balanced scan.
+    """
+    if not isinstance(raw, str):
+        raise LLMError("LLM response was not text")
+    stripped = raw.strip()
+    try:
+        return json.loads(stripped)
+    except ValueError:
+        pass
+    m = _JSON_FENCE_RE.search(stripped)
+    if m:
+        try:
+            return json.loads(m.group(1))
+        except ValueError:
+            pass
+    # Brace-balanced scan from the first '{' or '[' that opens a valid JSON.
+    for start in range(len(stripped)):
+        c = stripped[start]
+        if c not in "{[":
+            continue
+        close = "}" if c == "{" else "]"
+        depth = 0
+        in_str = False
+        escape = False
+        for i in range(start, len(stripped)):
+            ch = stripped[i]
+            if in_str:
+                if escape:
+                    escape = False
+                elif ch == "\\":
+                    escape = True
+                elif ch == '"':
+                    in_str = False
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == c:
+                depth += 1
+            elif ch == close:
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(stripped[start:i + 1])
+                    except ValueError:
+                        break
+    raise LLMError("could not extract JSON from LLM response")
+
+
+_EMAIL_SYSTEM = (
+    "You are a classifier for OSINT metadata extraction. Reply with JSON only, "
+    "no commentary, no markdown. Keys and categories must match the schema."
+)
+
+_AUTHOR_SYSTEM = _EMAIL_SYSTEM
+
+
+def _build_email_prompt(emails: List[str]) -> str:
+    schema_cats = ", ".join(EMAIL_CATEGORIES)
+    numbered = "\n".join(f"{i + 1}. {e}" for i, e in enumerate(emails))
+    return (
+        f"Classify each email address below into exactly one of: {schema_cats}.\n"
+        "Definitions:\n"
+        "- real_human: looks like a personal mailbox (first.last@..., initials, "
+        "a plausible human handle).\n"
+        "- role_based: a shared or automated mailbox (noreply, no-reply, info, "
+        "support, hello, contact, admin, webmaster, help, team, hr, sales).\n"
+        "- software_signature: a vendor-domain mailbox embedded by software "
+        "(e.g. xmp@adobe.com, @microsoft.com from an Office template).\n"
+        "- garbage: not an address, malformed, or clearly a placeholder "
+        "(example@example.com, test@test, foo@bar).\n"
+        "\n"
+        "Return a JSON object with exactly one key 'items', mapping to a list "
+        "with one object per input (same order), each having keys 'value' and "
+        "'category'. No extra keys. No prose.\n"
+        "\n"
+        "Input emails:\n"
+        f"{numbered}\n"
+    )
+
+
+def _build_author_prompt(authors: List[str]) -> str:
+    schema_cats = ", ".join(AUTHOR_CATEGORIES)
+    numbered = "\n".join(f"{i + 1}. {a}" for i, a in enumerate(authors))
+    return (
+        f"Classify each author/creator string below into exactly one of: "
+        f"{schema_cats}.\n"
+        "Definitions:\n"
+        "- real_human: a plausible personal name (first + last, initials, "
+        "or a credible handle for an individual).\n"
+        "- template_default: an office-suite or OS default "
+        "('Microsoft Office User', 'User', 'owner', 'author', empty-looking "
+        "placeholders).\n"
+        "- service_account: an administrative or shared account "
+        "('Administrator', 'root', 'admin', 'guest', 'www-data').\n"
+        "- software_signature: a product name used as a creator string "
+        "('Adobe Illustrator', 'Pages', 'LaTeX', 'Microsoft Word').\n"
+        "\n"
+        "Return a JSON object with exactly one key 'items', mapping to a list "
+        "with one object per input (same order), each having keys 'value' and "
+        "'category'. No extra keys. No prose.\n"
+        "\n"
+        "Input authors:\n"
+        f"{numbered}\n"
+    )
+
+
+def _coerce_items(raw: Any, allowed: Tuple[str, ...], expected: List[str]
+                  ) -> List[Dict[str, str]]:
+    """Normalize an LLM 'items' array back to a list indexed by the input order."""
+    if isinstance(raw, dict):
+        raw = raw.get("items", raw)
+    if not isinstance(raw, list):
+        raise LLMError("LLM response did not contain an 'items' list")
+    by_value: Dict[str, str] = {}
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        value = row.get("value")
+        category = row.get("category")
+        if not isinstance(value, str) or not isinstance(category, str):
+            continue
+        if category not in allowed:
+            category = allowed[-1]
+        by_value[value] = category
+    out: List[Dict[str, str]] = []
+    fallback = allowed[-1]
+    for exp in expected:
+        out.append({"value": exp,
+                    "category": by_value.get(exp, fallback)})
+    return out
+
+
+def classify_emails(emails: List[str], *, provider: str,
+                    model: Optional[str] = None,
+                    endpoint: Optional[str] = None,
+                    timeout: float = 60.0) -> List[Dict[str, str]]:
+    if not emails:
+        return []
+    prompt = _build_email_prompt(emails)
+    raw = llm_complete(prompt, provider=provider, model=model,
+                       endpoint=endpoint, system=_EMAIL_SYSTEM, timeout=timeout)
+    parsed = parse_classification_json(raw)
+    return _coerce_items(parsed, EMAIL_CATEGORIES, emails)
+
+
+def classify_authors(authors: List[str], *, provider: str,
+                     model: Optional[str] = None,
+                     endpoint: Optional[str] = None,
+                     timeout: float = 60.0) -> List[Dict[str, str]]:
+    if not authors:
+        return []
+    prompt = _build_author_prompt(authors)
+    raw = llm_complete(prompt, provider=provider, model=model,
+                       endpoint=endpoint, system=_AUTHOR_SYSTEM, timeout=timeout)
+    parsed = parse_classification_json(raw)
+    return _coerce_items(parsed, AUTHOR_CATEGORIES, authors)
+
+
+def _normalize_name(name: str) -> str:
+    """Lowercase, strip punctuation, collapse whitespace to compare identities."""
+    cleaned = re.sub(r"[^\w\s]", " ", name).lower()
+    return " ".join(cleaned.split())
+
+
+def correlate_identities(authors_classified: List[Dict[str, str]],
+                         emails_classified: List[Dict[str, str]]
+                         ) -> List[Dict[str, str]]:
+    """Flag author+email pairs that likely point to the same person.
+
+    Signal: an author labeled real_human whose normalized name appears in the
+    local part of an email also labeled real_human.
+    """
+    hits: List[Dict[str, str]] = []
+    human_authors = [a["value"] for a in authors_classified
+                     if a["category"] == "real_human"]
+    human_emails = [e["value"] for e in emails_classified
+                    if e["category"] == "real_human"]
+    for author in human_authors:
+        tokens = [t for t in _normalize_name(author).split() if len(t) > 1]
+        if not tokens:
+            continue
+        for email in human_emails:
+            local = email.split("@", 1)[0].lower()
+            if all(tok in local for tok in tokens):
+                hits.append({"author": author, "email": email})
+    return hits
+
+
+def _collect_identities(all_metadata: List[Dict[str, Any]],
+                        ignore_patterns: List[str]
+                        ) -> Tuple[List[str], List[str]]:
+    """Pull sorted unique author/creator and email strings for classification."""
+    authors: Set[str] = set()
+    emails: Set[str] = set()
+    for m in all_metadata:
+        for field in ("Creator", "Author", "Last Modified By"):
+            val = m.get(field)
+            if val and not PatternMatcher.matches_any_pattern(val, ignore_patterns):
+                authors.add(val)
+        hyperlinks = m.get("Hyperlinks", "")
+        if hyperlinks:
+            for link in hyperlinks.split(","):
+                link = link.strip()
+                if "@" in link and not PatternMatcher.matches_any_pattern(link, ignore_patterns):
+                    emails.add(link)
+    return sorted(authors), sorted(emails)
+
+
+def display_classification(all_metadata: List[Dict[str, Any]],
+                           ignore_patterns: List[str],
+                           provider: str,
+                           model: Optional[str],
+                           endpoint: Optional[str],
+                           dry_run: bool,
+                           timeout: float = 180.0) -> None:
+    """Entry point for --classify. Prints the triage block to stdout."""
+    authors, emails = _collect_identities(all_metadata, ignore_patterns)
+    if not authors and not emails:
+        print("\nNo identities to classify.")
+        return
+
+    if dry_run:
+        print("\n" + "=" * 50)
+        print("  CLASSIFICATION (dry-run, no network)")
+        print("=" * 50)
+        print(f"  Provider : {provider}")
+        print(f"  Model    : {model or LLM_DEFAULTS[provider]['model'] or '<cli default>'}")
+        print(f"  Endpoint : {endpoint or LLM_DEFAULTS[provider]['endpoint'] or '<cli>'}")
+        if authors:
+            print("\n  Author prompt:\n")
+            print(_build_author_prompt(authors))
+        if emails:
+            print("\n  Email prompt:\n")
+            print(_build_email_prompt(emails))
+        print("=" * 50 + "\n")
+        return
+
+    print("\n" + "=" * 50)
+    print("  CLASSIFICATION")
+    print("=" * 50)
+    print(f"  Provider          : {provider}")
+
+    try:
+        authors_classified = classify_authors(authors, provider=provider,
+                                              model=model, endpoint=endpoint,
+                                              timeout=timeout)
+    except LLMError as exc:
+        Logger.error(f"author classification failed: {exc}")
+        authors_classified = []
+
+    try:
+        emails_classified = classify_emails(emails, provider=provider,
+                                            model=model, endpoint=endpoint,
+                                            timeout=timeout)
+    except LLMError as exc:
+        Logger.error(f"email classification failed: {exc}")
+        emails_classified = []
+
+    if authors_classified:
+        buckets: Dict[str, List[str]] = {c: [] for c in AUTHOR_CATEGORIES}
+        for row in authors_classified:
+            buckets[row["category"]].append(row["value"])
+        print(f"\n  Authors ({len(authors_classified)}):")
+        for cat in AUTHOR_CATEGORIES:
+            if buckets[cat]:
+                print(f"    [{cat}]  {len(buckets[cat])}")
+                for v in buckets[cat]:
+                    print(f"      > {v}")
+
+    if emails_classified:
+        buckets = {c: [] for c in EMAIL_CATEGORIES}
+        for row in emails_classified:
+            buckets[row["category"]].append(row["value"])
+        print(f"\n  Emails ({len(emails_classified)}):")
+        for cat in EMAIL_CATEGORIES:
+            if buckets[cat]:
+                print(f"    [{cat}]  {len(buckets[cat])}")
+                for v in buckets[cat]:
+                    print(f"      > {v}")
+
+    if authors_classified and emails_classified:
+        corr = correlate_identities(authors_classified, emails_classified)
+        if corr:
+            print(f"\n  High-value correlations ({len(corr)}):")
+            for row in corr:
+                print(f"    * {row['author']}  <{row['email']}>")
+
+    print("=" * 50 + "\n")
+
+
 def main():
     """Main entry point for the application."""
     if '--no-banner' not in sys.argv:
@@ -2249,7 +2780,15 @@ def main():
                "   # Download files from a website with specified depth:\n"
                "python3 MetaDetective.py --scraping --depth 1 --download-dir directory --url https://example.com/\n"
                "   # Scrape a bot-protected site with headers copied from your browser ('Copy as cURL'):\n"
-               "python3 MetaDetective.py --scraping --scan --curl-file request.txt --url https://example.com/\n",
+               "python3 MetaDetective.py --scraping --scan --curl-file request.txt --url https://example.com/\n"
+               "\n"
+               "# AI-assisted triage (opt-in):\n"
+               "   # Local-first classification of authors and emails (auto-detects claude CLI or ollama):\n"
+               "python3 MetaDetective.py -d directory --classify\n"
+               "   # Classify with a specific ollama model:\n"
+               "python3 MetaDetective.py -d directory --classify --llm-provider ollama --llm-model llama3.2\n"
+               "   # Preview the prompt without sending it anywhere:\n"
+               "python3 MetaDetective.py -d directory --classify --llm-provider anthropic --llm-dry-run\n",
         formatter_class=argparse.RawTextHelpFormatter
     )
 
@@ -2298,6 +2837,41 @@ def main():
     display_group.add_argument('--format', choices=['formatted', 'concise'], help="Display format ('singular' display required):\n'formatted' for a formatted (stylized) display.\n'concise' for more classic (basic) formatting.")
     display_group.add_argument('--summary', action='store_true', help="Show a statistical summary: file count, unique identities, emails, GPS exposure, tools, date range.")
     display_group.add_argument('--timeline', action='store_true', help="Display a chronological timeline of document creation and modification events.")
+    display_group.add_argument(
+        '--classify', action='store_true',
+        help="Opt-in LLM triage of extracted identities (authors + emails) into\n"
+             "real humans vs role-based mailboxes, template defaults, service\n"
+             "accounts and software signatures. Nothing is sent without this flag."
+    )
+    display_group.add_argument(
+        '--llm-provider', choices=list(LLM_PROVIDERS), metavar='PROVIDER',
+        help=f"LLM backend for --classify: {', '.join(LLM_PROVIDERS)}.\n"
+             "Default: auto-detect, local-first "
+             "('claude' CLI > ollama daemon > ANTHROPIC_API_KEY > OPENAI_API_KEY)."
+    )
+    display_group.add_argument(
+        '--llm-model', metavar='MODEL',
+        help="Override the provider's default model (e.g. 'llama3.2' for ollama)."
+    )
+    display_group.add_argument(
+        '--llm-endpoint', metavar='URL',
+        help="Override the provider endpoint (e.g. http://10.0.0.5:11434 for a remote ollama)."
+    )
+    display_group.add_argument(
+        '--llm-dry-run', action='store_true',
+        help="Build and print the LLM prompt instead of sending it.\n"
+             "Useful to inspect exactly what would leave your machine."
+    )
+    display_group.add_argument(
+        '--llm-timeout', type=float, default=180.0, metavar='SEC',
+        help="Per-request LLM timeout in seconds (default: 180). Cold-start "
+             "of a local model can take over a minute."
+    )
+    display_group.add_argument(
+        '--yes-send', action='store_true',
+        help="Skip the confirmation prompt before sending data to a paid LLM provider "
+             "(anthropic, openai). Required for non-interactive runs."
+    )
     display_group.add_argument('--no-banner', action='store_true', help="Suppress the ASCII banner. Useful for scripting and pipeline integration.")
     display_group.add_argument('--no-geocode', action='store_true', help="Disable GPS reverse geocoding. No coordinates are sent to Nominatim/OpenStreetMap; raw GPS values are still shown.")
     display_group.add_argument('--nominatim-url', metavar='URL', help="Base URL of a Nominatim reverse-geocoding server (e.g. https://nominatim.example.com). Default: public OpenStreetMap server.")
@@ -2330,6 +2904,14 @@ def main():
 
     if args.curl_file and not args.scraping:
         parser.error("--curl-file only applies to scraping mode (--scraping/-s or an http(s) target).")
+
+    if (args.llm_provider or args.llm_model or args.llm_endpoint
+            or args.llm_dry_run or args.yes_send) and not args.classify:
+        parser.error("--llm-* and --yes-send options require --classify.")
+
+    if args.classify and args.scraping:
+        parser.error("--classify runs on extracted metadata (analysis mode); "
+                     "run the scrape first, then re-analyze the download dir with --classify.")
 
     if args.scraping:
         if args.directory or args.files or args.ignore:
@@ -2455,6 +3037,29 @@ def main():
 
         if args.timeline:
             display_timeline(all_metadata, ignore_patterns)
+
+        if args.classify:
+            try:
+                provider = resolve_llm_provider(args.llm_provider)
+            except LLMError as exc:
+                parser.error(f"--classify: {exc}")
+            if (provider in LLM_PAID_PROVIDERS
+                    and not args.yes_send
+                    and not args.llm_dry_run):
+                Logger.warning(
+                    f"--classify will send extracted identities to the paid "
+                    f"'{provider}' API. Pass --yes-send to confirm, "
+                    f"or --llm-dry-run to preview the prompt first."
+                )
+            else:
+                display_classification(
+                    all_metadata, ignore_patterns,
+                    provider=provider,
+                    model=args.llm_model,
+                    endpoint=args.llm_endpoint,
+                    dry_run=args.llm_dry_run,
+                    timeout=args.llm_timeout,
+                )
 
         if args.export:
             if args.export == 'html':
