@@ -614,6 +614,315 @@ class AddressResolver:
 
 
 # ============================================================================
+# Browser Header Replay (--curl-file)
+# ============================================================================
+
+class _ScopedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Drop credential headers when a redirect leaves the source host."""
+
+    def __init__(self, profile: 'CurlProfile') -> None:
+        super().__init__()
+        self.profile = profile
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and not self.profile.in_scope(newurl):
+            for store in (new.headers, new.unredirected_hdrs):
+                for name in list(store):
+                    if name.lower() in CurlProfile.SENSITIVE_HEADERS:
+                        del store[name]
+        return new
+
+
+class CurlProfile:
+    """Headers imported from a browser's 'Copy as cURL' command.
+
+    Only the flags that fit a GET scraping request are read:
+    -H/--header, -b/--cookie, -A/--user-agent, -e/--referer and --url.
+    Everything else (request body, non-GET methods, upload, proxy auth)
+    is skipped with a one-line warning.
+
+    Credential headers (cookies, Authorization, CSRF/API-key) are only
+    sent to the host the command was copied from. Cross-host redirects
+    strip them so --follow-extern cannot leak session material.
+    """
+
+    # Headers that only fit the original request or that would break urllib
+    # (which does not decompress gzip/br/zstd, and turns If-* into bodiless 304s).
+    DROPPED_HEADERS = {
+        'host', 'content-length', 'connection', 'accept-encoding', 'te',
+        'if-none-match', 'if-modified-since', 'if-match', 'if-unmodified-since',
+        'if-range', 'range', 'expect', 'transfer-encoding', 'upgrade',
+    }
+
+    # Headers that carry credentials; stay on the source host only.
+    SENSITIVE_HEADERS = {
+        'cookie', 'authorization', 'proxy-authorization',
+        'x-csrf-token', 'x-xsrf-token', 'x-csrftoken', 'x-api-key',
+    }
+
+    # curl options the parser actually consumes.
+    _READ_OPTS = {
+        '-H', '--header', '-b', '--cookie', '-A', '--user-agent',
+        '-e', '--referer', '--url', '-X', '--request',
+    }
+
+    def __init__(self, url: Optional[str], headers: List[Tuple[str, str]]) -> None:
+        self.url = url
+        self.headers = headers
+        self.scope_host = urlparse(url).hostname if url else None
+        self._opener: Optional[urllib.request.OpenerDirector] = None
+
+    # --- parsing --------------------------------------------------------
+
+    @staticmethod
+    def _tokenize(text: str) -> List[str]:
+        """Split a shell command line into tokens.
+
+        Handles POSIX quoting (single, double, backslash), line
+        continuations, and bash ANSI-C quoting ($'...'). Chrome emits
+        $'...' whenever a value contains a quote or a non-ASCII char,
+        which shlex alone does not handle.
+        """
+        tokens: List[str] = []
+        current: List[str] = []
+        in_token = False
+        i, n = 0, len(text)
+        while i < n:
+            ch = text[i]
+            if ch == '\\' and i + 1 < n and text[i + 1] in '\r\n':
+                i += 2
+                if text[i - 1] == '\r' and i < n and text[i] == '\n':
+                    i += 1
+                continue
+            if ch.isspace():
+                if in_token:
+                    tokens.append(''.join(current))
+                    current, in_token = [], False
+                i += 1
+                continue
+            in_token = True
+            if ch == "'":
+                end = text.find("'", i + 1)
+                if end == -1:
+                    raise ValueError("unterminated single quote in curl command.")
+                current.append(text[i + 1:end])
+                i = end + 1
+            elif ch == '"':
+                i += 1
+                while i < n and text[i] != '"':
+                    if text[i] == '\\' and i + 1 < n and text[i + 1] in '"\\$`\n':
+                        if text[i + 1] != '\n':
+                            current.append(text[i + 1])
+                        i += 2
+                    else:
+                        current.append(text[i])
+                        i += 1
+                if i >= n:
+                    raise ValueError("unterminated double quote in curl command.")
+                i += 1
+            elif ch == '$' and i + 1 < n and text[i + 1] == "'":
+                i += 2
+                raw: List[str] = []
+                while i < n and text[i] != "'":
+                    if text[i] == '\\' and i + 1 < n:
+                        raw.append(text[i:i + 2])
+                        i += 2
+                    else:
+                        raw.append(text[i])
+                        i += 1
+                if i >= n:
+                    raise ValueError("unterminated $'...' quote in curl command.")
+                i += 1
+                try:
+                    current.append(''.join(raw).encode('latin-1', 'backslashreplace').decode('unicode_escape'))
+                except UnicodeDecodeError as exc:
+                    raise ValueError(f"invalid escape in $'...' quote: {exc}")
+            elif ch == '\\' and i + 1 < n:
+                current.append(text[i + 1])
+                i += 2
+            else:
+                current.append(ch)
+                i += 1
+        if in_token:
+            tokens.append(''.join(current))
+        return tokens
+
+    @staticmethod
+    def _unescape_cmd(text: str) -> str:
+        """Convert Chrome's 'Copy as cURL (cmd)' Windows syntax to POSIX.
+
+        cmd.exe prefixes every special char with '^' (quotes included),
+        and uses '^\\n' for line continuations. Removing all '^X' pairs
+        reproduces the bash form; inner quotes written as \\^" survive
+        as \\" and the POSIX tokenizer handles them.
+        """
+        text = re.sub(r'\^\r?\n', ' ', text)
+        return re.sub(r'\^(.)', r'\1', text, flags=re.DOTALL)
+
+    @classmethod
+    def parse(cls, text: str) -> 'CurlProfile':
+        """Parse a curl command into a CurlProfile."""
+        text = text.strip().lstrip('\ufeff')
+        if '^"' in text or re.search(r'\^\r?\n', text):
+            text = cls._unescape_cmd(text)
+        tokens = cls._tokenize(text)
+        if not tokens or os.path.basename(tokens[0]).lower() not in ('curl', 'curl.exe'):
+            raise ValueError("not a curl command (first token must be 'curl').")
+
+        url: Optional[str] = None
+        headers: List[Tuple[str, str]] = []
+        cookies: List[str] = []
+        skipped_body = False
+
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            opt: Optional[str] = None
+            value: Optional[str] = None
+
+            # -H'Accept:...' attached-short-value form
+            if (tok.startswith('-') and not tok.startswith('--')
+                    and len(tok) > 2 and tok[:2] in cls._READ_OPTS):
+                opt, value = tok[:2], tok[2:]
+                i += 1
+            elif tok.startswith('-'):
+                opt = tok
+                i += 1
+                # Any option we read, or an unknown long option whose next
+                # token is not a flag, consumes one value.
+                takes_value = opt in cls._READ_OPTS or (
+                    opt.startswith('--') and i < len(tokens) and not tokens[i].startswith('-'))
+                if takes_value and i < len(tokens):
+                    value = tokens[i]
+                    i += 1
+            else:
+                if url is None:
+                    url = tok
+                i += 1
+                continue
+
+            if opt in ('-H', '--header'):
+                parsed = cls._parse_header(value or '')
+                if parsed is None:
+                    continue
+                if parsed[0].lower() == 'cookie':
+                    cookies.append(parsed[1])
+                else:
+                    headers.append(parsed)
+            elif opt in ('-b', '--cookie'):
+                if value and '=' in value:
+                    cookies.append(value)
+                elif value:
+                    Logger.warning(f"--curl-file: cookie-file argument '{value}' ignored.")
+            elif opt in ('-A', '--user-agent') and value:
+                headers.append(('User-Agent', value))
+            elif opt in ('-e', '--referer') and value:
+                headers.append(('Referer', value))
+            elif opt == '--url' and value:
+                url = value
+            elif opt in ('-X', '--request') and value and value.upper() != 'GET':
+                skipped_body = True
+
+        if skipped_body:
+            Logger.warning("--curl-file: non-GET method ignored (scraping is GET-only).")
+
+        if cookies:
+            headers.append(('Cookie', '; '.join(
+                c.strip().rstrip(';') for c in cookies if c.strip())))
+
+        # Drop forbidden headers and keep the last occurrence per name
+        # (curl's own semantics when a header is set twice).
+        filtered: List[Tuple[str, str]] = []
+        for name, val in headers:
+            lname = name.lower()
+            if lname in cls.DROPPED_HEADERS or name.startswith(':'):
+                continue
+            filtered = [(n, v) for n, v in filtered if n.lower() != lname]
+            filtered.append((name, val))
+
+        if url and not looks_like_url(url):
+            url = None
+        return cls(url, filtered)
+
+    @staticmethod
+    def _parse_header(raw: str) -> Optional[Tuple[str, str]]:
+        if ':' not in raw:
+            raise ValueError(f"malformed header (missing ':'): {raw!r}")
+        name, _, val = raw.partition(':')
+        name, val = name.strip(), val.strip()
+        if not name or not val:
+            return None
+        return name, val
+
+    @classmethod
+    def from_file(cls, path: str) -> 'CurlProfile':
+        """Load a curl command from a file, or from stdin when path == '-'."""
+        try:
+            if path == '-':
+                text = sys.stdin.read()
+            else:
+                with open(path, 'r', encoding='utf-8-sig') as fh:
+                    text = fh.read()
+        except OSError as exc:
+            raise ValueError(f"cannot read curl file '{path}': {exc.strerror or exc}")
+        except UnicodeDecodeError:
+            raise ValueError(f"curl file '{path}' is not valid UTF-8.")
+        return cls.parse(text)
+
+    # --- request helpers ------------------------------------------------
+
+    @property
+    def user_agent(self) -> Optional[str]:
+        for name, val in self.headers:
+            if name.lower() == 'user-agent':
+                return val
+        return None
+
+    def in_scope(self, url: str) -> bool:
+        host = urlparse(url).hostname
+        return bool(self.scope_host and host and host.lower() == self.scope_host.lower())
+
+    def headers_for(self, url: str) -> Dict[str, str]:
+        """Headers to send for ``url``. User-Agent is excluded here so
+        that the globally resolved USER_AGENT (which --user-agent can
+        override) always wins. Credential headers are stripped when the
+        target is outside the scope host.
+        """
+        excluded = {'user-agent'}
+        if not self.in_scope(url):
+            excluded |= self.SENSITIVE_HEADERS
+        return {name: val for name, val in self.headers if name.lower() not in excluded}
+
+    def open(self, request: urllib.request.Request, timeout: int):
+        if self._opener is None:
+            self._opener = urllib.request.build_opener(_ScopedRedirectHandler(self))
+        return self._opener.open(request, timeout=timeout)
+
+
+# Active profile for the current run (set in main() when --curl-file is used).
+CURL_PROFILE: Optional[CurlProfile] = None
+
+
+def build_request_headers(url: str) -> Dict[str, str]:
+    """Build the HTTP headers for a scraping request to ``url``.
+
+    Without --curl-file this is just the User-Agent. With it, the
+    browser headers are replayed; credentials go only to the source host.
+    """
+    headers = CURL_PROFILE.headers_for(url) if CURL_PROFILE else {}
+    headers['User-Agent'] = USER_AGENT
+    return headers
+
+
+def open_url(request: urllib.request.Request, timeout: int):
+    """Open a scraping request, honouring --curl-file redirect scoping."""
+    if CURL_PROFILE is not None:
+        return CURL_PROFILE.open(request, timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
+
+
+# ============================================================================
 # Web Scraping Classes
 # ============================================================================
 
@@ -675,8 +984,8 @@ class WebScraper:
             links, since e.g. GitHub Pages 301-redirects '/repo' to '/repo/'.
         """
         try:
-            request = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            request = urllib.request.Request(url, headers=build_request_headers(url))
+            with open_url(request, timeout) as response:
                 # Final URL after any redirects; relative links resolve against it.
                 effective_url = response.geturl() or url
 
@@ -798,8 +1107,8 @@ class FileDownloader:
 
             local_filename = os.path.join(download_dir, filename)
 
-            request = urllib.request.Request(encoded_url, headers={'User-Agent': USER_AGENT})
-            with urllib.request.urlopen(request, timeout=timeout) as response:
+            request = urllib.request.Request(encoded_url, headers=build_request_headers(encoded_url))
+            with open_url(request, timeout) as response:
                 data = response.read()
                 file_hash = FileDownloader.calculate_hash(data)
 
@@ -1938,7 +2247,9 @@ def main():
                "   # Download files from a website to a specified directory:\n"
                "python3 MetaDetective.py --scraping --download-dir directory --url https://example.com/\n"
                "   # Download files from a website with specified depth:\n"
-               "python3 MetaDetective.py --scraping --depth 1 --download-dir directory --url https://example.com/\n",
+               "python3 MetaDetective.py --scraping --depth 1 --download-dir directory --url https://example.com/\n"
+               "   # Scrape a bot-protected site with headers copied from your browser ('Copy as cURL'):\n"
+               "python3 MetaDetective.py --scraping --scan --curl-file request.txt --url https://example.com/\n",
         formatter_class=argparse.RawTextHelpFormatter
     )
 
@@ -1965,6 +2276,14 @@ def main():
         help=f"Custom User-Agent string or preset name. Presets: {ua_presets_list}. "
              "Example: --user-agent stealth, --user-agent chrome-win, "
              "or --user-agent 'MetaDetective/2.0'"
+    )
+    scraping_group.add_argument(
+        "--curl-file", metavar="FILE",
+        help="Replay a real browser's request headers to get past bot detection.\n"
+             "FILE holds a request copied with the browser dev tools 'Copy as cURL'\n"
+             "(bash or cmd); use '-' to read it from stdin. Every header is reused;\n"
+             "cookies and auth headers are only sent to the host it was copied from.\n"
+             "--user-agent, if also given, overrides the imported User-Agent."
     )
 
     analysis_group = parser.add_argument_group('analysis options', 'Main analysis options.')
@@ -2009,6 +2328,9 @@ def main():
         NOMINATIM_SCHEME = parsed_nominatim.scheme
         NOMINATIM_HOST = parsed_nominatim.netloc
 
+    if args.curl_file and not args.scraping:
+        parser.error("--curl-file only applies to scraping mode (--scraping/-s or an http(s) target).")
+
     if args.scraping:
         if args.directory or args.files or args.ignore:
             parser.error("Analysis arguments (--directory/-d, --files/-f, and --ignore/-i) cannot be used with scrapping options (--scraping/-s).")
@@ -2029,7 +2351,27 @@ def main():
 
         extensions = args.extensions if args.extensions else EXTENSIONS.copy()
 
-        global USER_AGENT
+        global USER_AGENT, CURL_PROFILE
+        if args.curl_file:
+            try:
+                CURL_PROFILE = CurlProfile.from_file(args.curl_file)
+            except ValueError as exc:
+                parser.error(f"--curl-file: {exc}")
+            target_host = urlparse(args.url).hostname
+            if CURL_PROFILE.scope_host is None:
+                CURL_PROFILE.scope_host = target_host
+                Logger.warning("--curl-file: no URL found in the curl command; "
+                               "credentials scoped to the --url host.")
+            elif not CURL_PROFILE.in_scope(args.url):
+                Logger.warning(
+                    f"--curl-file: command was copied from "
+                    f"'{CURL_PROFILE.scope_host}' but scraping '{target_host}'; "
+                    f"credentials only reach '{CURL_PROFILE.scope_host}'."
+                )
+            if CURL_PROFILE.user_agent and not args.user_agent:
+                USER_AGENT = CURL_PROFILE.user_agent
+            print(f"[*] Imported {len(CURL_PROFILE.headers)} header(s) from curl file.")
+
         if args.user_agent:
             ua = args.user_agent
             if ua in UA_PRESETS:

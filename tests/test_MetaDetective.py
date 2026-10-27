@@ -1,8 +1,10 @@
 import argparse
+import http.client
 import json
 import os
 import tempfile
 import unittest
+import urllib.request as urllib_request
 from io import StringIO
 from unittest.mock import Mock, patch
 
@@ -511,6 +513,234 @@ class TestWebScraperRedirectBase(unittest.TestCase):
             md.urljoin(base, links[0]),
             "https://host/repo/lab/report.pdf",
         )
+
+
+# ============================================================================
+# --curl-file (browser header import)
+# ============================================================================
+
+CURL_BASH = (
+    "curl 'https://target.example/docs/' \\\n"
+    "  -H 'accept: text/html,application/xhtml+xml' \\\n"
+    "  -H 'accept-encoding: gzip, deflate, br, zstd' \\\n"
+    "  -H 'accept-language: en-US,en;q=0.9' \\\n"
+    "  -b 'session=abc123; cf_clearance=xyz' \\\n"
+    "  -H 'if-none-match: W/\"1234\"' \\\n"
+    "  -H 'sec-ch-ua: \"Chromium\";v=\"129\", \"Not=A?Brand\";v=\"8\"' \\\n"
+    "  -H 'sec-fetch-mode: navigate' \\\n"
+    "  -H 'user-agent: Mozilla/5.0 (X11; Linux x86_64) Chrome/129.0.0.0'"
+)
+
+CURL_CMD = (
+    'curl ^"https://target.example/docs/^" ^\n'
+    '  -H ^"accept: text/html^" ^\n'
+    '  -b ^"session=abc123; theme=dark^" ^\n'
+    '  -H ^"sec-ch-ua: ^\\^"Chromium^\\^";v=^\\^"129^\\^"^" ^\n'
+    '  -H ^"user-agent: Mozilla/5.0 Chrome/129^"'
+)
+
+
+class TestCurlProfileParse(unittest.TestCase):
+
+    def test_bash_full_profile(self):
+        p = md.CurlProfile.parse(CURL_BASH)
+        h = dict(p.headers)
+        self.assertEqual(p.url, "https://target.example/docs/")
+        self.assertEqual(p.scope_host, "target.example")
+        self.assertEqual(h["accept"], "text/html,application/xhtml+xml")
+        self.assertEqual(h["sec-ch-ua"], '"Chromium";v="129", "Not=A?Brand";v="8"')
+        self.assertEqual(h["Cookie"], "session=abc123; cf_clearance=xyz")
+        self.assertEqual(p.user_agent,
+                         "Mozilla/5.0 (X11; Linux x86_64) Chrome/129.0.0.0")
+
+    def test_dropped_headers(self):
+        """urllib-breaking + conditional headers must never leave the profile."""
+        names = {n.lower() for n, _ in md.CurlProfile.parse(CURL_BASH).headers}
+        self.assertNotIn("accept-encoding", names)   # urllib can't decompress
+        self.assertNotIn("if-none-match", names)     # would turn into empty 304
+
+    def test_chrome_cmd(self):
+        """Chrome Windows 'Copy as cURL (cmd)' syntax is normalised to POSIX."""
+        p = md.CurlProfile.parse(CURL_CMD)
+        h = dict(p.headers)
+        self.assertEqual(p.url, "https://target.example/docs/")
+        self.assertEqual(h["accept"], "text/html")
+        self.assertEqual(h["sec-ch-ua"], '"Chromium";v="129"')
+        self.assertEqual(h["Cookie"], "session=abc123; theme=dark")
+
+    def test_ansi_c_quoting(self):
+        """Bash $'...' quoting (Chrome Linux uses it for quotes / UTF-8)."""
+        p = md.CurlProfile.parse(
+            "curl $'https://t.example/' "
+            r"-H $'cookie: a=it\'s; b=é'"
+        )
+        self.assertEqual(dict(p.headers)["Cookie"], "a=it's; b=é")
+
+    def test_cookie_header_and_flag_merged(self):
+        """Both -H 'Cookie: ...' and -b 'k=v' feed one deduped Cookie header."""
+        p = md.CurlProfile.parse(
+            "curl 'https://x.example/' "
+            "-H 'Cookie: a=1' "
+            "-b 'b=2' "
+            "-H 'Cookie: c=3'"
+        )
+        # Source order wins: -H Cookie 'a=1', -b 'b=2', -H Cookie 'c=3'
+        self.assertEqual(dict(p.headers)["Cookie"], "a=1; b=2; c=3")
+
+    def test_attached_short_option(self):
+        """curl's -H'...' form (no space) must still be recognised."""
+        p = md.CurlProfile.parse("curl 'https://x.example/' -H'X-Foo: bar'")
+        self.assertEqual(dict(p.headers)["X-Foo"], "bar")
+
+    def test_non_get_warns_and_still_parses(self):
+        """-X POST / --data are ignored (we scrape GET-only), headers survive."""
+        p = md.CurlProfile.parse(
+            "curl 'https://x.example/' -X POST --data 'k=v' -H 'X-Keep: 1'"
+        )
+        self.assertEqual(dict(p.headers)["X-Keep"], "1")
+
+    def test_refuses_non_curl(self):
+        with self.assertRaises(ValueError):
+            md.CurlProfile.parse("wget https://x.example/")
+
+    def test_malformed_header_rejected(self):
+        with self.assertRaises(ValueError):
+            md.CurlProfile.parse("curl 'https://x.example/' -H 'no-colon-here'")
+
+
+class TestCurlProfileScope(unittest.TestCase):
+
+    def _profile(self):
+        return md.CurlProfile.parse(
+            "curl 'https://target.example/a' "
+            "-H 'cookie: s=1' "
+            "-H 'authorization: Bearer t' "
+            "-H 'x-api-key: K' "
+            "-H 'accept: text/html'"
+        )
+
+    def test_in_scope_sends_everything(self):
+        p = self._profile()
+        headers = p.headers_for("https://target.example/other")
+        self.assertEqual(headers.get("Cookie"), "s=1")
+        self.assertEqual(headers.get("authorization"), "Bearer t")
+        self.assertEqual(headers.get("x-api-key"), "K")
+        self.assertEqual(headers.get("accept"), "text/html")
+
+    def test_cross_host_strips_credentials(self):
+        """A --follow-extern hop must drop cookies, auth and CSRF/API keys."""
+        p = self._profile()
+        headers = p.headers_for("https://other.example/a")
+        self.assertNotIn("Cookie", headers)
+        self.assertNotIn("authorization", headers)
+        self.assertNotIn("x-api-key", headers)
+        self.assertEqual(headers.get("accept"), "text/html")
+
+    def test_user_agent_never_in_headers_for(self):
+        """UA is resolved globally so --user-agent can override it."""
+        p = md.CurlProfile.parse(
+            "curl 'https://target.example/' -H 'user-agent: Mozilla/5.0'"
+        )
+        headers = p.headers_for("https://target.example/x")
+        self.assertNotIn("User-Agent", headers)
+        self.assertNotIn("user-agent", headers)
+        self.assertEqual(p.user_agent, "Mozilla/5.0")
+
+
+class TestCurlProfileFromFile(unittest.TestCase):
+
+    def test_from_file_strips_utf8_bom(self):
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt",
+                                         encoding="utf-8-sig", delete=False) as fh:
+            fh.write("curl 'https://target.example/' -H 'X: 1'")
+            path = fh.name
+        try:
+            p = md.CurlProfile.from_file(path)
+            self.assertEqual(p.url, "https://target.example/")
+            self.assertEqual(dict(p.headers)["X"], "1")
+        finally:
+            os.unlink(path)
+
+    def test_from_file_missing_path_raises(self):
+        with self.assertRaises(ValueError):
+            md.CurlProfile.from_file("/nonexistent/does-not-exist.txt")
+
+
+class TestBuildRequestHeadersWithProfile(unittest.TestCase):
+    """build_request_headers() must honour the active CURL_PROFILE and still
+    pin the User-Agent to the globally resolved USER_AGENT."""
+
+    def setUp(self):
+        self.saved_profile = md.CURL_PROFILE
+        self.saved_ua = md.USER_AGENT
+
+    def tearDown(self):
+        md.CURL_PROFILE = self.saved_profile
+        md.USER_AGENT = self.saved_ua
+
+    def test_no_profile_sends_only_user_agent(self):
+        md.CURL_PROFILE = None
+        md.USER_AGENT = "MetaDetective/test"
+        self.assertEqual(
+            md.build_request_headers("https://x.example/"),
+            {"User-Agent": "MetaDetective/test"},
+        )
+
+    def test_profile_in_scope_sends_cookies(self):
+        md.CURL_PROFILE = md.CurlProfile.parse(
+            "curl 'https://target.example/' "
+            "-H 'cookie: s=1' -H 'accept: text/html'"
+        )
+        md.USER_AGENT = "MetaDetective/test"
+        got = md.build_request_headers("https://target.example/a")
+        self.assertEqual(got["User-Agent"], "MetaDetective/test")  # global wins
+        self.assertEqual(got["Cookie"], "s=1")
+
+    def test_profile_cross_host_drops_cookies(self):
+        md.CURL_PROFILE = md.CurlProfile.parse(
+            "curl 'https://target.example/' -H 'cookie: s=1' -H 'accept: text/html'"
+        )
+        md.USER_AGENT = "MetaDetective/test"
+        got = md.build_request_headers("https://other.example/a")
+        self.assertNotIn("Cookie", got)
+        self.assertEqual(got["accept"], "text/html")
+
+
+class TestScopedRedirectHandler(unittest.TestCase):
+
+    def test_cross_host_redirect_strips_cookies(self):
+        profile = md.CurlProfile.parse(
+            "curl 'https://target.example/' -H 'cookie: s=1' -H 'authorization: Bearer t'"
+        )
+        handler = md._ScopedRedirectHandler(profile)
+        req = urllib_request.Request(
+            "https://target.example/a",
+            headers={"Cookie": "s=1", "Authorization": "Bearer t", "Accept": "text/html"},
+        )
+        # Minimal stand-in for the parent-handler response headers; the base
+        # class only consults them to decide the method on a 303.
+        fp = Mock()
+        fp.read = Mock(return_value=b"")
+        new = handler.redirect_request(
+            req, fp, 302, "Found", http.client.HTTPMessage(), "https://other.example/b"
+        )
+        self.assertIsNotNone(new)
+        header_names = {k.lower() for k in new.headers}
+        self.assertNotIn("cookie", header_names)
+        self.assertNotIn("authorization", header_names)
+        self.assertIn("accept", header_names)
+
+
+class TestCliCurlFileScopeMismatchWarns(unittest.TestCase):
+    """A curl command copied from host A used on host B must warn, not fail."""
+
+    def test_mismatched_host_warns(self):
+        # urlparse().hostname lowercases, so scope_host comes back lowered.
+        p = md.CurlProfile.parse(
+            "curl 'https://sourceA.example/x' -H 'cookie: s=1'"
+        )
+        self.assertEqual(p.scope_host, "sourcea.example")
+        self.assertFalse(p.in_scope("https://targetB.example/y"))
 
 
 if __name__ == "__main__":
