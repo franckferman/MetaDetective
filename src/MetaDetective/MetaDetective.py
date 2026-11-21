@@ -2644,6 +2644,16 @@ def correlate_identities(authors_classified: List[Dict[str, str]],
     return hits
 
 
+def _normalize_email(raw: str) -> str:
+    """Strip common exiftool wrappers from a Hyperlinks row: mailto:, angle
+    brackets, trailing punctuation. Keeps the address itself untouched."""
+    cleaned = raw.strip().strip("<>").strip()
+    lower = cleaned.lower()
+    if lower.startswith("mailto:"):
+        cleaned = cleaned[len("mailto:"):]
+    return cleaned.strip()
+
+
 def _collect_identities(all_metadata: List[Dict[str, Any]],
                         ignore_patterns: List[str]
                         ) -> Tuple[List[str], List[str]]:
@@ -2658,9 +2668,9 @@ def _collect_identities(all_metadata: List[Dict[str, Any]],
         hyperlinks = m.get("Hyperlinks", "")
         if hyperlinks:
             for link in hyperlinks.split(","):
-                link = link.strip()
-                if "@" in link and not PatternMatcher.matches_any_pattern(link, ignore_patterns):
-                    emails.add(link)
+                normalized = _normalize_email(link)
+                if "@" in normalized and not PatternMatcher.matches_any_pattern(normalized, ignore_patterns):
+                    emails.add(normalized)
     return sorted(authors), sorted(emails)
 
 
@@ -2670,12 +2680,15 @@ def display_classification(all_metadata: List[Dict[str, Any]],
                            model: Optional[str],
                            endpoint: Optional[str],
                            dry_run: bool,
-                           timeout: float = 180.0) -> None:
-    """Entry point for --classify. Prints the triage block to stdout."""
+                           timeout: float = 180.0
+                           ) -> Optional[Tuple[List[Dict[str, str]], List[Dict[str, str]], List[Dict[str, str]]]]:
+    """Entry point for --classify. Prints the triage block and returns the
+    classified data (authors, emails, correlations) so callers like --brief
+    can reuse it with no extra LLM call. Returns None on dry-run or empty."""
     authors, emails = _collect_identities(all_metadata, ignore_patterns)
     if not authors and not emails:
         print("\nNo identities to classify.")
-        return
+        return None
 
     if dry_run:
         print("\n" + "=" * 50)
@@ -2691,7 +2704,7 @@ def display_classification(all_metadata: List[Dict[str, Any]],
             print("\n  Email prompt:\n")
             print(_build_email_prompt(emails))
         print("=" * 50 + "\n")
-        return
+        return None
 
     print("\n" + "=" * 50)
     print("  CLASSIFICATION")
@@ -2736,14 +2749,200 @@ def display_classification(all_metadata: List[Dict[str, Any]],
                 for v in buckets[cat]:
                     print(f"      > {v}")
 
+    correlations: List[Dict[str, str]] = []
     if authors_classified and emails_classified:
-        corr = correlate_identities(authors_classified, emails_classified)
-        if corr:
-            print(f"\n  High-value correlations ({len(corr)}):")
-            for row in corr:
+        correlations = correlate_identities(authors_classified, emails_classified)
+        if correlations:
+            print(f"\n  High-value correlations ({len(correlations)}):")
+            for row in correlations:
                 print(f"    * {row['author']}  <{row['email']}>")
 
     print("=" * 50 + "\n")
+    return authors_classified, emails_classified, correlations
+
+
+# ============================================================================
+# Business brief (--brief)
+# ============================================================================
+#
+# A non-technical, fact-only summary of a run: who, when, what tools were used,
+# what re-usable OSINT came out. Pure Python reformat of what --classify has
+# already produced: no extra LLM call, no free-form prose generation, nothing
+# the model can hallucinate. Every line is either a count, a date, a verbatim
+# metadata value, or a verbatim classified-as-real_human identity.
+
+
+_INTERNAL_HINT_PATTERNS = (
+    re.compile(r"\bWIN-[A-Z0-9-]{3,}\b", re.IGNORECASE),
+    re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.local\b"),
+    re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.lan\b"),
+    re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.corp\b"),
+    re.compile(r"\b[A-Za-z0-9._-]+@[A-Za-z0-9.-]+\.internal\b"),
+)
+
+
+def _infer_target(args: Any) -> str:
+    """Pick a short, non-sensitive label for the 'Target' row.
+
+    Priority: scraping URL hostname (always public), then the analysed directory
+    basename, then '-'. A list of files reports its count so the brief does not
+    silently claim a single target when several unrelated files were passed.
+    """
+    url = getattr(args, "url", None)
+    if url:
+        host = urlparse(url).hostname
+        if host:
+            return host
+    directory = getattr(args, "directory", None)
+    if directory:
+        return os.path.basename(os.path.normpath(directory)) or directory
+    files = getattr(args, "files", None)
+    if files:
+        return f"{len(files)} file(s)"
+    target = getattr(args, "target", None)
+    if target:
+        return str(target)
+    return "-"
+
+
+def _extract_period(all_metadata: List[Dict[str, Any]]) -> Optional[Tuple[str, str]]:
+    """Return (earliest, latest) YYYY-MM-DD across Create/Modify dates, or None."""
+    dates: List[str] = []
+    for m in all_metadata:
+        for field in ("Create Date", "Modify Date"):
+            val = m.get(field)
+            if not val:
+                continue
+            # exiftool emits 'YYYY:MM:DD HH:MM:SS' or 'YYYY-MM-DD ...'.
+            # The first ten characters are what we need, normalized to '-'.
+            head = str(val)[:10].replace(":", "-")
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", head):
+                dates.append(head)
+    if not dates:
+        return None
+    dates.sort()
+    return dates[0], dates[-1]
+
+
+def _collect_software_tools(all_metadata: List[Dict[str, Any]],
+                            ignore_patterns: List[str]) -> List[str]:
+    tools: Set[str] = set()
+    for m in all_metadata:
+        for field in ("Creator Tool", "Producer", "Software"):
+            val = m.get(field)
+            if val and not PatternMatcher.matches_any_pattern(val, ignore_patterns):
+                tools.add(str(val))
+    return sorted(tools)
+
+
+def _count_gps_exposed(all_metadata: List[Dict[str, Any]]) -> int:
+    count = 0
+    for m in all_metadata:
+        if m.get("GPS Position") or m.get("Formatted GPS Position"):
+            count += 1
+    return count
+
+
+def _collect_internal_hints(all_metadata: List[Dict[str, Any]]) -> List[str]:
+    """Pattern-scan author-like and hyperlink fields for internal leaks."""
+    hits: Set[str] = set()
+    for m in all_metadata:
+        for field in ("Author", "Creator", "Last Modified By",
+                      "Camera ID", "Serial Number", "Hyperlinks"):
+            val = m.get(field)
+            if not val:
+                continue
+            text = str(val)
+            for pat in _INTERNAL_HINT_PATTERNS:
+                for match in pat.findall(text):
+                    hits.add(match)
+    return sorted(hits)
+
+
+def build_brief(all_metadata: List[Dict[str, Any]],
+                ignore_patterns: List[str],
+                authors_classified: List[Dict[str, str]],
+                emails_classified: List[Dict[str, str]],
+                correlations: List[Dict[str, str]],
+                target: str) -> str:
+    """Return the BRIEF block as a string. Pure reformat, no LLM, no prose."""
+    lines: List[str] = []
+    lines.append("=" * 50)
+    lines.append("  BRIEF")
+    lines.append("=" * 50)
+    lines.append(f"  Target             : {target}")
+    lines.append(f"  Documents scanned  : {len(all_metadata)}")
+
+    period = _extract_period(all_metadata)
+    if period:
+        lines.append(f"  Period             : {period[0]} -> {period[1]}")
+    else:
+        lines.append("  Period             : -")
+
+    human_authors = [a["value"] for a in authors_classified
+                     if a["category"] == "real_human"]
+    human_emails = [e["value"] for e in emails_classified
+                    if e["category"] == "real_human"]
+    corr_by_author: Dict[str, str] = {c["author"]: c["email"] for c in correlations}
+    unmatched_humans = [a for a in human_authors if a not in corr_by_author]
+
+    lines.append("")
+    lines.append("  Confirmed employees (name + email):")
+    if human_authors:
+        for author in sorted(human_authors):
+            email = corr_by_author.get(author)
+            if email:
+                lines.append(f"    * {author:30s} <{email}>")
+            else:
+                lines.append(f"    * {author:30s} (email not found)")
+    else:
+        lines.append("    (none identified)")
+
+    tools = _collect_software_tools(all_metadata, ignore_patterns)
+    gps_count = _count_gps_exposed(all_metadata)
+    hints = _collect_internal_hints(all_metadata)
+
+    lines.append("")
+    lines.append("  Technical exposure:")
+    lines.append(f"    * Software tools   : {', '.join(tools) if tools else '-'}")
+    lines.append(f"    * GPS-exposed      : {gps_count} file(s)")
+    lines.append(f"    * Internal hints   : {', '.join(hints) if hints else '-'}")
+
+    lines.append("")
+    lines.append("  Reusable for engagement:")
+    lines.append(f"    * {len(human_emails)} personal email address(es) (confirmed humans)")
+    lines.append(f"    * {len(unmatched_humans)} named target(s) without email (OSINT follow-up needed)")
+    lines.append(f"    * {gps_count} GPS-exposed document(s)")
+
+    lines.append("=" * 50)
+    return "\n".join(lines)
+
+
+def display_brief(all_metadata: List[Dict[str, Any]],
+                  ignore_patterns: List[str],
+                  classified: Optional[Tuple[List[Dict[str, str]],
+                                             List[Dict[str, str]],
+                                             List[Dict[str, str]]]],
+                  target: str) -> None:
+    """Print the BRIEF block, or a short explanation when no data is available."""
+    if not all_metadata:
+        print("\n" + "=" * 50)
+        print("  BRIEF")
+        print("=" * 50)
+        print("  No data.")
+        print("=" * 50 + "\n")
+        return
+    if classified is None:
+        print("\n" + "=" * 50)
+        print("  BRIEF")
+        print("=" * 50)
+        print("  No classification data (dry-run or empty corpus).")
+        print("=" * 50 + "\n")
+        return
+    authors_classified, emails_classified, correlations = classified
+    print("\n" + build_brief(all_metadata, ignore_patterns,
+                             authors_classified, emails_classified,
+                             correlations, target) + "\n")
 
 
 def main():
@@ -2787,7 +2986,9 @@ def main():
                "   # Classify with a specific ollama model:\n"
                "python3 MetaDetective.py -d directory --classify --llm-provider ollama --llm-model llama3.2\n"
                "   # Preview the prompt without sending it anywhere:\n"
-               "python3 MetaDetective.py -d directory --classify --llm-provider anthropic --llm-dry-run\n",
+               "python3 MetaDetective.py -d directory --classify --llm-provider anthropic --llm-dry-run\n"
+               "   # Business brief (one-page summary for a non-technical reader):\n"
+               "python3 MetaDetective.py -d directory --classify --brief\n",
         formatter_class=argparse.RawTextHelpFormatter
     )
 
@@ -2871,6 +3072,13 @@ def main():
         help="Skip the confirmation prompt before sending data to a paid LLM provider "
              "(anthropic, openai). Required for non-interactive runs."
     )
+    display_group.add_argument(
+        '--brief', action='store_true',
+        help="Print a business-oriented, fact-only summary of the run (target,\n"
+             "period, confirmed employees with emails, software exposure, GPS,\n"
+             "re-usable OSINT). Requires --classify; no extra LLM call, pure\n"
+             "reformat of what --classify has already produced."
+    )
     display_group.add_argument('--no-banner', action='store_true', help="Suppress the ASCII banner. Useful for scripting and pipeline integration.")
     display_group.add_argument('--no-geocode', action='store_true', help="Disable GPS reverse geocoding. No coordinates are sent to Nominatim/OpenStreetMap; raw GPS values are still shown.")
     display_group.add_argument('--nominatim-url', metavar='URL', help="Base URL of a Nominatim reverse-geocoding server (e.g. https://nominatim.example.com). Default: public OpenStreetMap server.")
@@ -2911,6 +3119,9 @@ def main():
     if args.classify and args.scraping:
         parser.error("--classify runs on extracted metadata (analysis mode); "
                      "run the scrape first, then re-analyze the download dir with --classify.")
+
+    if args.brief and not args.classify:
+        parser.error("--brief re-uses --classify output; pass --classify as well.")
 
     if args.scraping:
         if args.directory or args.files or args.ignore:
@@ -3043,6 +3254,7 @@ def main():
             except LLMError as exc:
                 parser.error(f"--classify: {exc}")
             paid_needs_confirm = provider in LLM_PAID_PROVIDERS and not args.yes_send and not args.llm_dry_run
+            classified = None
             if paid_needs_confirm:
                 Logger.warning(
                     f"--classify will send extracted identities to the paid "
@@ -3050,7 +3262,7 @@ def main():
                     f"or --llm-dry-run to preview the prompt first."
                 )
             else:
-                display_classification(
+                classified = display_classification(
                     all_metadata, ignore_patterns,
                     provider=provider,
                     model=args.llm_model,
@@ -3058,6 +3270,9 @@ def main():
                     dry_run=args.llm_dry_run,
                     timeout=args.llm_timeout,
                 )
+            if args.brief:
+                display_brief(all_metadata, ignore_patterns,
+                              classified, _infer_target(args))
 
         if args.export:
             if args.export == 'html':

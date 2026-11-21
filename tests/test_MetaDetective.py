@@ -1121,5 +1121,242 @@ class TestCliLlmFlagsRequireClassify(unittest.TestCase):
             self.assertEqual(cm.exception.code, 2)
 
 
+# ============================================================================
+# Business brief (--brief)
+# ============================================================================
+
+
+class TestNormalizeEmail(unittest.TestCase):
+
+    def test_strips_mailto_prefix(self):
+        self.assertEqual(md._normalize_email("mailto:john@x.com"), "john@x.com")
+
+    def test_case_insensitive_prefix(self):
+        self.assertEqual(md._normalize_email("MailTo:J@x.com"), "J@x.com")
+
+    def test_strips_angle_brackets(self):
+        self.assertEqual(md._normalize_email("<john@x.com>"), "john@x.com")
+
+    def test_plain_address_passes_through(self):
+        self.assertEqual(md._normalize_email("john@x.com"), "john@x.com")
+
+
+class TestCollectIdentitiesNormalizesEmails(unittest.TestCase):
+
+    def test_hyperlinks_field_strips_mailto_in_output(self):
+        meta = [{"Hyperlinks": "mailto:john@x.com, mailto:jane@x.com"}]
+        _, emails = md._collect_identities(meta, [])
+        self.assertEqual(emails, ["jane@x.com", "john@x.com"])
+
+
+class TestInferTarget(unittest.TestCase):
+
+    def _ns(self, **kw):
+        return argparse.Namespace(**{"url": None, "directory": None,
+                                     "files": None, "target": None, **kw})
+
+    def test_url_wins_hostname_only(self):
+        self.assertEqual(
+            md._infer_target(self._ns(url="https://Target.example.com/a")),
+            "target.example.com",
+        )
+
+    def test_directory_uses_basename(self):
+        self.assertEqual(
+            md._infer_target(self._ns(directory="/tmp/loot/")),
+            "loot",
+        )
+
+    def test_files_count_shape(self):
+        self.assertEqual(
+            md._infer_target(self._ns(files=["a.pdf", "b.pdf"])),
+            "2 file(s)",
+        )
+
+    def test_no_signal_returns_dash(self):
+        self.assertEqual(md._infer_target(self._ns()), "-")
+
+
+class TestExtractPeriod(unittest.TestCase):
+
+    def test_colon_separated_dates_are_normalized(self):
+        meta = [
+            {"Create Date": "2023:04:15 09:12:33"},
+            {"Modify Date": "2024:11:02 18:00:01"},
+        ]
+        self.assertEqual(md._extract_period(meta), ("2023-04-15", "2024-11-02"))
+
+    def test_dash_separated_dates_pass_through(self):
+        meta = [{"Create Date": "2024-06-01"}, {"Modify Date": "2024-06-30"}]
+        self.assertEqual(md._extract_period(meta), ("2024-06-01", "2024-06-30"))
+
+    def test_no_dates_returns_none(self):
+        self.assertIsNone(md._extract_period([{"Author": "John"}]))
+
+    def test_malformed_dates_are_ignored(self):
+        meta = [{"Create Date": "yesterday"},
+                {"Modify Date": "2024:07:01 12:00:00"}]
+        self.assertEqual(md._extract_period(meta), ("2024-07-01", "2024-07-01"))
+
+
+class TestCollectSoftwareTools(unittest.TestCase):
+
+    def test_dedup_and_sort_across_three_fields(self):
+        meta = [
+            {"Creator Tool": "Adobe Illustrator", "Producer": "LaTeX"},
+            {"Creator Tool": "Adobe Illustrator", "Software": "Microsoft Word"},
+        ]
+        self.assertEqual(
+            md._collect_software_tools(meta, []),
+            ["Adobe Illustrator", "LaTeX", "Microsoft Word"],
+        )
+
+    def test_ignore_patterns_suppress_matches(self):
+        meta = [{"Creator Tool": "Adobe Illustrator"},
+                {"Producer": "LaTeX"}]
+        self.assertEqual(
+            md._collect_software_tools(meta, [r"^Adobe"]),
+            ["LaTeX"],
+        )
+
+
+class TestCountGpsExposed(unittest.TestCase):
+
+    def test_counts_distinct_gps_fields(self):
+        meta = [
+            {"GPS Position": "48.8566, 2.3522"},
+            {"Formatted GPS Position": "Paris, FR"},
+            {"Author": "nobody"},
+        ]
+        self.assertEqual(md._count_gps_exposed(meta), 2)
+
+
+class TestCollectInternalHints(unittest.TestCase):
+
+    def test_windows_hostname_pattern(self):
+        meta = [{"Author": "WIN-DC01-ACME\\bob"}]
+        self.assertEqual(md._collect_internal_hints(meta), ["WIN-DC01-ACME"])
+
+    def test_dot_local_email_pattern(self):
+        meta = [{"Author": "jane@corp.local"}]
+        self.assertEqual(md._collect_internal_hints(meta), ["jane@corp.local"])
+
+    def test_no_match_returns_empty(self):
+        meta = [{"Author": "John Smith"}, {"Author": "jane@acme.com"}]
+        self.assertEqual(md._collect_internal_hints(meta), [])
+
+
+class TestBuildBrief(unittest.TestCase):
+
+    def _build(self, meta, authors_c, emails_c, correlations, target="acme.com"):
+        return md.build_brief(meta, [], authors_c, emails_c, correlations, target)
+
+    def test_matched_and_unmatched_employees(self):
+        meta = [{"Create Date": "2024:01:01 00:00:00"}]
+        authors_c = [
+            {"value": "John Smith", "category": "real_human"},
+            {"value": "Alice Johnson", "category": "real_human"},
+            {"value": "Marie Dubois", "category": "real_human"},
+            {"value": "Administrator", "category": "service_account"},
+        ]
+        emails_c = [
+            {"value": "john.smith@acme.com", "category": "real_human"},
+            {"value": "alice.johnson@acme.com", "category": "real_human"},
+        ]
+        correlations = [
+            {"author": "John Smith", "email": "john.smith@acme.com"},
+            {"author": "Alice Johnson", "email": "alice.johnson@acme.com"},
+        ]
+        out = self._build(meta, authors_c, emails_c, correlations)
+        self.assertIn("John Smith", out)
+        self.assertIn("<john.smith@acme.com>", out)
+        self.assertIn("Marie Dubois", out)
+        self.assertIn("(email not found)", out)
+        # Administrator must not leak into the employees section
+        self.assertNotIn("* Administrator", out)
+        self.assertIn("2 personal email address(es)", out)
+        self.assertIn("1 named target(s) without email", out)
+
+    def test_target_and_counts_appear(self):
+        meta = [{"Create Date": "2023:05:05 10:00:00"}] * 5
+        out = self._build(meta, [], [], [])
+        self.assertIn("Target             : acme.com", out)
+        self.assertIn("Documents scanned  : 5", out)
+        self.assertIn("Period             : 2023-05-05 -> 2023-05-05", out)
+        self.assertIn("(none identified)", out)
+
+    def test_software_and_gps_lines(self):
+        meta = [
+            {"Creator Tool": "Adobe Illustrator",
+             "GPS Position": "48.8, 2.3"},
+            {"Producer": "LaTeX"},
+        ]
+        out = self._build(meta, [], [], [])
+        self.assertIn("Adobe Illustrator, LaTeX", out)
+        self.assertIn("GPS-exposed      : 1 file(s)", out)
+
+    def test_internal_hint_surfaces(self):
+        meta = [{"Author": "WIN-DC01\\ops"}]
+        out = self._build(meta, [], [], [])
+        self.assertIn("Internal hints   : WIN-DC01", out)
+
+    def test_no_ai_slop_tokens_in_output(self):
+        meta = [{"Create Date": "2024:01:01 00:00:00"}]
+        out = self._build(meta, [], [], [])
+        for token in ("robust", "comprehensive", "powerful", "seamless",
+                      "concerning", "significant", "elevate"):
+            self.assertNotIn(token.lower(), out.lower(),
+                             f"AI-slop token {token!r} leaked into brief")
+
+    def test_no_em_or_en_dash_in_output(self):
+        meta = [{"Create Date": "2024:01:01 00:00:00"},
+                {"Modify Date": "2024:02:02 00:00:00"}]
+        out = self._build(meta, [], [], [])
+        self.assertNotIn("–", out)  # en-dash
+        self.assertNotIn("—", out)  # em-dash
+
+
+class TestDisplayBrief(unittest.TestCase):
+
+    def test_empty_metadata_prints_no_data(self):
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            md.display_brief([], [], None, "-")
+        self.assertIn("No data.", out.getvalue())
+
+    def test_dry_run_or_no_classified_prints_explanation(self):
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            md.display_brief([{"Author": "John"}], [], None, "x")
+        self.assertIn("No classification data", out.getvalue())
+
+    def test_classified_tuple_drives_full_brief(self):
+        with patch("sys.stdout", new_callable=StringIO) as out:
+            md.display_brief(
+                [{"Author": "John", "Create Date": "2024:01:01 00:00:00"}],
+                [],
+                (
+                    [{"value": "John", "category": "real_human"}],
+                    [{"value": "j@x.com", "category": "real_human"}],
+                    [{"author": "John", "email": "j@x.com"}],
+                ),
+                "x.com",
+            )
+        content = out.getvalue()
+        self.assertIn("BRIEF", content)
+        self.assertIn("Target             : x.com", content)
+        self.assertIn("<j@x.com>", content)
+
+
+class TestCliBriefRequiresClassify(unittest.TestCase):
+
+    def test_brief_without_classify_errors(self):
+        with patch.object(md.sys, "argv",
+                          ["prog", "-d", ".", "--brief"]), \
+             patch("src.MetaDetective.MetaDetective.check_exiftool_installed"), \
+             patch("src.MetaDetective.MetaDetective.show_banner"):
+            with self.assertRaises(SystemExit) as cm:
+                md.main()
+            self.assertEqual(cm.exception.code, 2)
+
+
 if __name__ == "__main__":
     unittest.main()

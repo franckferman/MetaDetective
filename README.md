@@ -481,8 +481,17 @@ Default: auto-detect, local-first (`claude` CLI > ollama daemon > `ANTHROPIC_API
 | `--llm-timeout` | 180 | Per-request timeout in seconds |
 | `--llm-dry-run` | off | Print the prompt instead of sending it |
 | `--yes-send` | off | Confirm paid-provider use for non-interactive runs |
+| `--brief` | off | After classification, print a business-oriented, fact-only summary |
 
 > The identities you send are typically public once a document is published, but a corpus of them is still information about the target. Prefer `claude-code` or `ollama` when the engagement is sensitive. `--llm-dry-run` is the right first step on an unfamiliar target.
+
+**Business brief (`--brief`)** — pair with `--classify` to append a one-page, fact-only summary aimed at a non-technical reader (manager, team lead, report-writer). The LLM only tags identities; the brief itself is pure Python reformat with zero generated prose, so it cannot hallucinate.
+
+```bash
+python3 MetaDetective.py -d ./loot/ --classify --brief
+```
+
+What it reports: target label, documents scanned, date range, confirmed employees (name paired with email when correlated), software exposure, GPS-exposed file count, and three re-usable OSINT counts for the engagement. No adjectives, no severity ratings, no recommendations.
 
 ### Reverse geocoding and privacy
 

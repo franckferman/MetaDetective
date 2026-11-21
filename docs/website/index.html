@@ -596,6 +596,16 @@
         <p class="exhibit-desc">Metadata dumps mix real humans with template defaults, service accounts and software signatures. <span class="hi">--classify</span> buckets authors and emails through a local or remote LLM and flags author/email pairs that likely point to the same person. Local-first auto-detect (<span class="hi">claude</span> CLI, then <span class="hi">ollama</span>) keeps the data on your box; paid providers are gated behind <span class="hi">--yes-send</span>, and <span class="hi">--llm-dry-run</span> prints the exact prompt instead of sending it.</p>
       </div>
 
+      <div class="exhibit">
+        <div class="exhibit-tag">
+          <div class="exhibit-num">12</div>
+          <span class="exhibit-label">Exhibit L</span>
+          <span class="new-tag">new</span>
+        </div>
+        <h3 class="exhibit-title">Business Brief</h3>
+        <p class="exhibit-desc">Pair <span class="hi">--classify</span> with <span class="hi">--brief</span> to append a one-page, fact-only summary for a non-technical reader. Target, period, confirmed employees with emails, software exposure, GPS count, re-usable OSINT counts. Pure Python reformat of what <span class="hi">--classify</span> already produced: no extra LLM call, no free-form prose, nothing the model can hallucinate.</p>
+      </div>
+
     </div>
   </div>
 </section>
